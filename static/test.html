@@ -1,0 +1,19 @@
+<html>
+  <body>
+    <h1>Screenshot service test page</h1>
+    <form action="/api/screenshot/html" method="post" target="_blank">
+        <label for="html">HTML:</label><br/>
+        <textarea id="html" name="html" rows="10" cols="50"><html>
+<body>
+<h1>Hello world</h1>
+<p>Test page</p>
+</body>
+</html></textarea><br/>
+        <label for="width">Width:</label><br/>
+        <input type="number" id="width" name="width" value="1024"/><br/>
+        <label for="height">Height:</label><br/>
+        <input type="number" id="height" name="height" value="768"/><br/>
+        <button type="submit">Screenshot</button>
+    </form>
+  </body>
+</html>

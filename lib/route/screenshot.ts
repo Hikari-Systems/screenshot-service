@@ -1,0 +1,104 @@
+import {
+  LocalNextFunction,
+  LocalRequest,
+  LocalResponse,
+  logging,
+} from '@hikari-systems/hs.utils';
+import express from 'express';
+import { chromium } from 'playwright';
+
+const log = logging('routes:screenshot');
+
+const router = express.Router();
+
+router.post(
+  '/html',
+  express.json(),
+  express.urlencoded({ extended: true }),
+  async (req: LocalRequest, res: LocalResponse, next: LocalNextFunction) => {
+    const { height, width, html, transparent } = req.body as {
+      height: string;
+      width: string;
+      html: string;
+      transparent?: string;
+    };
+
+    log.debug(`Screenshot request: ${width}x${height} on supplied html`);
+
+    try {
+      const browser = await chromium.launch({
+        headless: true,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+          '--no-zygote',
+          '--single-process',
+        ],
+      });
+      const page = await browser.newPage({
+        viewport: { width: Number(width), height: Number(height) },
+      });
+      await page.setContent(html, { waitUntil: 'networkidle' });
+      const screenshotBuffer = await page.screenshot({
+        type: 'png',
+        omitBackground: (transparent || 'true') === 'true',
+      });
+      await browser.close();
+
+      res.set('Content-Type', 'image/png');
+      return res.status(200).send(screenshotBuffer);
+    } catch (err: any) {
+      log.error('Error generating screenshot from html', err);
+      return next(err);
+    }
+  },
+);
+
+router.post(
+  '/url',
+  express.json(),
+  express.urlencoded({ extended: true }),
+  async (req: LocalRequest, res: LocalResponse, next: LocalNextFunction) => {
+    const { height, width, url, transparent } = req.body as {
+      height: string;
+      width: string;
+      url: string;
+      transparent?: string;
+    };
+
+    log.debug(`Screenshot request: ${width}x${height} for url: ${url}`);
+
+    try {
+      const browser = await chromium.launch({
+        headless: true,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+          '--no-zygote',
+          '--single-process',
+        ],
+      });
+      const page = await browser.newPage({
+        viewport: { width: Number(width), height: Number(height) },
+      });
+      await page.goto(url, { waitUntil: 'networkidle' });
+      const screenshotBuffer = await page.screenshot({
+        type: 'png',
+        omitBackground: (transparent || 'true') === 'true',
+      });
+      await browser.close();
+
+      res.set('Content-Type', 'image/png');
+      return res.status(200).send(screenshotBuffer);
+    } catch (err: any) {
+      log.error('Error generating screenshot from url', err);
+      return next(err);
+    }
+  },
+);
+
+export default router;
