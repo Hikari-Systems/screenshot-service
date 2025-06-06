@@ -3,17 +3,19 @@ import {
   LocalRequest,
   LocalResponse,
   logging,
+  config,
 } from '@hikari-systems/hs.utils';
 import express from 'express';
 import { chromium } from 'playwright';
 
+const { configString } = config;
 const log = logging('routes:screenshot');
 
 const router = express.Router();
 
 router.post(
   '/html',
-  express.json({ limit: '15mb' }),
+  express.json({ limit: configString('server:postLimit', '10mb') }),
   express.urlencoded({ extended: true }),
   async (req: LocalRequest, res: LocalResponse, next: LocalNextFunction) => {
     const { height, width, html, transparent } = req.body as {
