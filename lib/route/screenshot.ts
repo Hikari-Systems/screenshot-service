@@ -13,7 +13,7 @@ const router = express.Router();
 
 router.post(
   '/html',
-  express.json(),
+  express.json({ limit: '15mb' }),
   express.urlencoded({ extended: true }),
   async (req: LocalRequest, res: LocalResponse, next: LocalNextFunction) => {
     const { height, width, html, transparent } = req.body as {
