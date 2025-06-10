@@ -8,7 +8,7 @@ import {
 import express from 'express';
 import { chromium } from 'playwright';
 
-const { configString } = config;
+const { configString, configBoolean } = config;
 const log = logging('routes:screenshot');
 
 const router = express.Router();
@@ -26,6 +26,9 @@ router.post(
     };
 
     log.debug(`Screenshot request: ${width}x${height} on supplied html`);
+    if (configBoolean('log:showHtml', false)) {
+      log.debug(`***Html: ${html}`);
+    }
 
     try {
       const browser = await chromium.launch({
