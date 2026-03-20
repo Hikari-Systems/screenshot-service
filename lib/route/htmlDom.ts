@@ -5,7 +5,7 @@ import {
   logging,
 } from '@hikari-systems/hs.utils';
 import express from 'express';
-import { chromium } from 'playwright';
+import { connectBrowser } from '../browser';
 
 const log = logging('routes:htmlDom');
 
@@ -27,18 +27,9 @@ router.post(
     );
 
     try {
-      const browser = await chromium.launch({
-        headless: true,
-        args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-gpu',
-          '--no-zygote',
-          '--single-process',
-        ],
-      });
-      const page = await browser.newPage();
+      const browser = await connectBrowser();
+      const context = await browser.newContext();
+      const page = await context.newPage();
       await page.goto(url, { waitUntil: 'networkidle' });
       if (waitForCss.trim() !== '') {
         await page.waitForSelector(waitForCss, { state: 'visible' });
@@ -51,6 +42,8 @@ router.post(
         htmlDom = await page.content();
       }
 
+      await page.close();
+      await context.close();
       await browser.close();
 
       res.set('Content-Type', 'text/html');

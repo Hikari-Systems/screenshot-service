@@ -6,7 +6,7 @@ import {
   config,
 } from '@hikari-systems/hs.utils';
 import express from 'express';
-import { chromium } from 'playwright';
+import { connectBrowser } from '../browser';
 
 const { configString, configBoolean } = config;
 const log = logging('routes:screenshot');
@@ -31,25 +31,18 @@ router.post(
     }
 
     try {
-      const browser = await chromium.launch({
-        headless: true,
-        args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-gpu',
-          '--no-zygote',
-          '--single-process',
-        ],
-      });
-      const page = await browser.newPage({
+      const browser = await connectBrowser();
+      const context = await browser.newContext({
         viewport: { width: Number(width), height: Number(height) },
       });
+      const page = await context.newPage();
       await page.setContent(html, { waitUntil: 'networkidle' });
       const screenshotBuffer = await page.screenshot({
         type: 'png',
         omitBackground: (transparent || 'true') === 'true',
       });
+      await page.close();
+      await context.close();
       await browser.close();
 
       res.set('Content-Type', 'image/png');
@@ -76,25 +69,18 @@ router.post(
     log.debug(`Screenshot request: ${width}x${height} for url: ${url}`);
 
     try {
-      const browser = await chromium.launch({
-        headless: true,
-        args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-gpu',
-          '--no-zygote',
-          '--single-process',
-        ],
-      });
-      const page = await browser.newPage({
+      const browser = await connectBrowser();
+      const context = await browser.newContext({
         viewport: { width: Number(width), height: Number(height) },
       });
+      const page = await context.newPage();
       await page.goto(url, { waitUntil: 'networkidle' });
       const screenshotBuffer = await page.screenshot({
         type: 'png',
         omitBackground: (transparent || 'true') === 'true',
       });
+      await page.close();
+      await context.close();
       await browser.close();
 
       res.set('Content-Type', 'image/png');
