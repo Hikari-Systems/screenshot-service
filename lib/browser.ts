@@ -1,3 +1,5 @@
+import { createServer } from 'net';
+import type { AddressInfo } from 'net';
 import type { ChildProcessWithoutNullStreams } from 'child_process';
 import { logging } from '@hikari-systems/hs.utils';
 import { chromium } from 'playwright';
@@ -5,29 +7,39 @@ import type { Browser } from 'playwright';
 
 const log = logging('browser');
 
-const LIGHTPANDA_HOST = '127.0.0.1';
-const LIGHTPANDA_PORT = 9222;
-
-let proc: ChildProcessWithoutNullStreams | null = null;
-
-export async function startLightpanda(): Promise<void> {
-  log.debug('Starting Lightpanda CDP server...');
-  const { lightpanda } = await import('@lightpanda/browser');
-  proc = await lightpanda.serve({
-    host: LIGHTPANDA_HOST,
-    port: LIGHTPANDA_PORT,
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address() as AddressInfo;
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
   });
-  log.debug(`Lightpanda CDP server started (pid: ${proc.pid})`);
 }
 
-export function stopLightpanda(): void {
-  if (proc) {
-    proc.kill();
-    proc = null;
-    log.debug('Lightpanda CDP server stopped');
-  }
+export interface BrowserHandle {
+  browser: Browser;
+  close(): Promise<void>;
 }
 
-export async function connectBrowser(): Promise<Browser> {
-  return chromium.connectOverCDP(`ws://${LIGHTPANDA_HOST}:${LIGHTPANDA_PORT}`);
+export async function launchBrowser(): Promise<BrowserHandle> {
+  const port = await getFreePort();
+  const { lightpanda } = await import('@lightpanda/browser');
+  const proc: ChildProcessWithoutNullStreams = await lightpanda.serve({
+    host: '127.0.0.1',
+    port,
+  });
+  log.debug(`Lightpanda started on port ${port} (pid: ${proc.pid})`);
+
+  const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}`);
+
+  return {
+    browser,
+    async close() {
+      await browser.close();
+      proc.kill();
+      log.debug(`Lightpanda stopped (pid: ${proc.pid})`);
+    },
+  };
 }

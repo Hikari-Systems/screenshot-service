@@ -6,7 +6,7 @@ import {
   config,
 } from '@hikari-systems/hs.utils';
 import express from 'express';
-import { connectBrowser } from '../browser';
+import { launchBrowser } from '../browser';
 
 const { configString, configBoolean } = config;
 const log = logging('routes:screenshot');
@@ -31,25 +31,25 @@ router.post(
     }
 
     try {
-      const browser = await connectBrowser();
-      const context = await browser.newContext({
-        viewport: { width: Number(width), height: Number(height) },
-      });
-      const page = await context.newPage();
-      await page.setContent(html, { waitUntil: 'networkidle' });
-      const screenshotBuffer = await page.screenshot({
-        type: 'png',
-        omitBackground: (transparent || 'true') === 'true',
-      });
-      await page.close();
-      await context.close();
-      await browser.close();
-
-      res.set('Content-Type', 'image/png');
-      return res.status(200).send(screenshotBuffer);
+      const handle = await launchBrowser();
+      try {
+        const context = await handle.browser.newContext({
+          viewport: { width: Number(width), height: Number(height) },
+        });
+        const page = await context.newPage();
+        await page.setContent(html, { waitUntil: 'networkidle' });
+        const screenshotBuffer = await page.screenshot({
+          type: 'png',
+          omitBackground: (transparent || 'true') === 'true',
+        });
+        res.set('Content-Type', 'image/png');
+        res.status(200).send(screenshotBuffer);
+      } finally {
+        await handle.close();
+      }
     } catch (err: any) {
       log.error('Error generating screenshot from html', err);
-      return next(err);
+      next(err);
     }
   },
 );
@@ -69,25 +69,25 @@ router.post(
     log.debug(`Screenshot request: ${width}x${height} for url: ${url}`);
 
     try {
-      const browser = await connectBrowser();
-      const context = await browser.newContext({
-        viewport: { width: Number(width), height: Number(height) },
-      });
-      const page = await context.newPage();
-      await page.goto(url, { waitUntil: 'networkidle' });
-      const screenshotBuffer = await page.screenshot({
-        type: 'png',
-        omitBackground: (transparent || 'true') === 'true',
-      });
-      await page.close();
-      await context.close();
-      await browser.close();
-
-      res.set('Content-Type', 'image/png');
-      return res.status(200).send(screenshotBuffer);
+      const handle = await launchBrowser();
+      try {
+        const context = await handle.browser.newContext({
+          viewport: { width: Number(width), height: Number(height) },
+        });
+        const page = await context.newPage();
+        await page.goto(url, { waitUntil: 'networkidle' });
+        const screenshotBuffer = await page.screenshot({
+          type: 'png',
+          omitBackground: (transparent || 'true') === 'true',
+        });
+        res.set('Content-Type', 'image/png');
+        res.status(200).send(screenshotBuffer);
+      } finally {
+        await handle.close();
+      }
     } catch (err: any) {
       log.error('Error generating screenshot from url', err);
-      return next(err);
+      next(err);
     }
   },
 );
