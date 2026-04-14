@@ -9,7 +9,7 @@ const app = express();
 app.use(routes);
 
 const port = parseInt(config.get('server:port') || '3000', 10);
-const server = app.listen(port, async () => {
+const server = app.listen(port, () => {
   log.debug(
     `Screenshot-service listening on port ${port}: go to http://localhost:${port}/`,
   );

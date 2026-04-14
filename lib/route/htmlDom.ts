@@ -5,7 +5,7 @@ import {
   logging,
 } from '@hikari-systems/hs.utils';
 import express from 'express';
-import { chromium } from 'playwright';
+import { launchBrowser } from '../browser';
 
 const log = logging('routes:htmlDom');
 
@@ -27,37 +27,32 @@ router.post(
     );
 
     try {
-      const browser = await chromium.launch({
-        headless: true,
-        args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-gpu',
-          '--no-zygote',
-          '--single-process',
-        ],
-      });
-      const page = await browser.newPage();
-      await page.goto(url, { waitUntil: 'networkidle' });
-      if (waitForCss.trim() !== '') {
-        await page.waitForSelector(waitForCss, { state: 'visible' });
+      const handle = await launchBrowser();
+      try {
+        const context = await handle.browser.newContext();
+        const page = await context.newPage();
+        await page.goto(url, { waitUntil: 'networkidle' });
+        if (waitForCss.trim() !== '') {
+          await page.waitForSelector(waitForCss, { state: 'visible' });
+        }
+
+        let htmlDom: string;
+        if (filterCss && filterCss.trim() !== '') {
+          htmlDom = await page
+            .locator(filterCss)
+            .evaluate((el) => el.innerHTML);
+        } else {
+          htmlDom = await page.content();
+        }
+
+        res.set('Content-Type', 'text/html');
+        res.status(200).send(htmlDom);
+      } finally {
+        await handle.close();
       }
-
-      let htmlDom: string;
-      if (filterCss && filterCss.trim() !== '') {
-        htmlDom = await page.locator(filterCss).evaluate((el) => el.innerHTML);
-      } else {
-        htmlDom = await page.content();
-      }
-
-      await browser.close();
-
-      res.set('Content-Type', 'text/html');
-      return res.status(200).send(htmlDom);
     } catch (err: any) {
       log.error('Error generating HTML DOM from url', err);
-      return next(err);
+      next(err);
     }
   },
 );

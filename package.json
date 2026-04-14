@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@hikari-systems/hs.utils": "^0.0.55",
+    "@lightpanda/browser": "^1.2.0",
     "dayjs": "^1.11.13",
     "death": "^1.1.0",
     "esbuild": "^0.25.4",
