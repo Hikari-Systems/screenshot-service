@@ -7,6 +7,7 @@ import {
 } from '@hikari-systems/hs.utils';
 import express from 'express';
 import { chromium } from 'playwright';
+import { createPage, launchBrowser, throttleHost } from '../browser';
 
 const { configString, configBoolean } = config;
 const log = logging('routes:screenshot');
@@ -76,18 +77,9 @@ router.post(
     log.debug(`Screenshot request: ${width}x${height} for url: ${url}`);
 
     try {
-      const browser = await chromium.launch({
-        headless: true,
-        args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-gpu',
-          '--no-zygote',
-          '--single-process',
-        ],
-      });
-      const page = await browser.newPage({
+      await throttleHost(url);
+      const browser = await launchBrowser();
+      const { page } = await createPage(browser, {
         viewport: { width: Number(width), height: Number(height) },
       });
       await page.goto(url, { waitUntil: 'networkidle' });
