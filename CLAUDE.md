@@ -1,0 +1,133 @@
+# CLAUDE.md — screenshot-service
+
+Guidance for writing code/instructions that call this service. For the prose
+overview see [`README.md`](./README.md). This file is the **option reference +
+decision guide**.
+
+## What it is
+
+A Playwright (headless Chromium) renderer behind a tiny Express API. You give it
+a URL; it runs the page's JS and hands back the rendered HTML (or a PNG). It does
+**not** parse, extract, or transform — the caller does that. Errors surface as
+HTTP 500 with an HTML error body.
+
+Base URL in-cluster: `http://screenshot-service:3000`. All POST bodies are JSON;
+send `Content-Type: application/json` and (by convention) `X-API-Key`.
+
+## Pick the endpoint
+
+- Need the **HTML/DOM** of a page → `POST /api/htmlDom/url`.
+- Need a **PNG** of a page → `POST /api/screenshot/url`.
+- Need a **PNG of HTML you already have** → `POST /api/screenshot/html`.
+
+## `POST /api/htmlDom/url` — every option
+
+```jsonc
+{
+  "url": "https://…",          // required
+  "waitUntil": "networkidle",   // load | domcontentloaded | networkidle | commit (default networkidle)
+  "timeoutMs": 30000,           // page.goto timeout ONLY; on timeout returns partial DOM, no error
+  "waitForCss": "ul.results",   // wait for selector visible before capture
+  "filterCss": "ul.results",    // return this element's innerHTML (single-block path only)
+  "clickSchedule": [            // optional; presence switches the response to JSON multi-DOM
+    { "selector": "a.next", "delayMs": 1500 }
+  ]
+}
+```
+
+### Decision guide
+
+1. **Page is server-rendered / content already in HTML** → just send `url`. Add
+   `waitUntil: "domcontentloaded"` if `networkidle` is slow or never settles.
+2. **Content appears after an XHR/JS render** → add `waitForCss` for an element
+   that only exists once the list is present. (Single-block path: this wait is
+   **strict 30s**; if it never appears you get a 500.)
+3. **You only want a sub-tree** → add `filterCss`. It must match **exactly one**
+   element (strict locator) — 0 or 2+ matches ⇒ 500. Prefer an `id` or a unique
+   container; do **not** use comma selectors like `main, div.content`.
+4. **Content is gated behind a click** (cookie consent, "Load more", "Next") →
+   use `clickSchedule` (below). Don't use `filterCss` here — scope client-side.
+
+### `clickSchedule` (multi-DOM)
+
+Presence of a non-empty `clickSchedule` changes everything about the response:
+
+- Response is `application/json`: `{ "doms": ["<html0>", "<html1>", …] }`.
+- **N steps → N+1 blocks.** `doms[0]` is pre-click; `doms[i]` is after click `i`
+  + its `delayMs` settle wait.
+- Each block is the **whole page** (`page.content()`). `filterCss` is **ignored**
+  on this path — apply your own scoping/extraction to each block.
+- `waitForCss` is **tolerant** here (timeout → warn + proceed).
+- Clicks are **best-effort**: a missing selector logs a warning and the sequence
+  continues (no 500). Each click has a 10s timeout; `delayMs` defaults to 1000ms.
+- The service reads only `selector` and `delayMs` from each entry; any other
+  keys (e.g. `harvest`, per-step selectors a caller like rss-converter adds) are
+  ignored here.
+
+Use the same selector repeatedly to walk a stable pager:
+
+```json
+{ "url": "https://site/list", "clickSchedule": [
+  { "selector": "a[rel=next]", "delayMs": 2000 },
+  { "selector": "a[rel=next]", "delayMs": 2000 }
+]}
+```
+
+→ 3 blocks: list page 1, page 2, page 3. (Click delays must be long enough for
+the next page to render; there is no per-step `waitForCss`.)
+
+Cookie-consent unlock, then capture:
+
+```json
+{ "url": "https://site/news", "clickSchedule": [
+  { "selector": "#onetrust-accept-btn-handler", "delayMs": 800 }
+]}
+```
+
+→ 2 blocks: `doms[0]` is the gated page, `doms[1]` is post-consent. The caller
+decides which to keep.
+
+## `POST /api/screenshot/url` / `/html`
+
+```jsonc
+{ "url": "https://…", "width": 1200, "height": 800, "transparent": "false" }
+// or, for /html:
+{ "html": "<div>…</div>", "width": 1200, "height": 800 }
+```
+
+Returns `image/png`. Always renders with `waitUntil: "networkidle"`. `/html`
+honours the `server:postLimit` body cap (default `10mb`).
+
+## Gotchas
+
+- **`filterCss` is strict** (single match) on the non-clickSchedule path — the #1
+  cause of surprise 500s. If you need a multi-match container, fetch the full DOM
+  (omit `filterCss`) and scope client-side.
+- **`waitForCss` 30s strict timeout** on the single-block path becomes a 500 if
+  the selector never shows (anti-bot block, wrong selector, lazy content). On the
+  `clickSchedule` path the same wait is tolerant.
+- **`networkidle` can hang** on pages with long-polling/analytics; `timeoutMs`
+  bounds it (and partial DOM is returned), or switch `waitUntil`.
+- **Anti-bot blocks** (Akamai/Cloudflare "Access Denied", reCAPTCHA) return a
+  200 with a block-page body — not an error. Inspect the DOM; no option fixes a
+  hard edge block. Stealth mode helps with soft fingerprinting only.
+- **Per-host throttle** (`screenshot:minHostIntervalMs`, default 1500ms) serialises
+  requests to the same host — expect added latency on bursts.
+- **Stealth launch** uses full Chromium and may fail to launch in constrained
+  sandboxes; see the README's "Stealth vs headless shell".
+
+## Behaviour-affecting config
+
+These are service config (not per-request): `screenshot:stealth`,
+`screenshot:browserChannel`, `screenshot:userAgent`, `screenshot:locale`,
+`screenshot:timezone`, `screenshot:minHostIntervalMs`, `server:postLimit`. Set via
+`config.json`, the `/sandbox` overlay, or `__`-separated env vars
+(`screenshot__stealth=false`). See README for the full table.
+
+## Code map
+
+- `lib/route/htmlDom.ts` — DOM endpoint + `runClickSchedule`.
+- `lib/clickSchedule.ts` — `normalizeClickSchedule` (coerces/validates steps).
+- `lib/route/screenshot.ts` — PNG endpoints.
+- `lib/browser.ts` — `launchBrowser` / `createPage` (stealth) / `throttleHost`.
+- `lib/index.ts` — route wiring.

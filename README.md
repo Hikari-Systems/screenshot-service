@@ -1,1 +1,171 @@
 # screenshot-service
+
+A small HTTP service that drives headless Chromium (Playwright) to:
+
+- **render a page's DOM** after JavaScript runs — `POST /api/htmlDom/url`
+- **screenshot a URL or a supplied HTML fragment** to PNG — `POST /api/screenshot/url`, `POST /api/screenshot/html`
+
+It is the rendering backend for scrapers like
+[`rss-converter`](https://github.com/Hikari-Systems/rss-converter): the caller
+sends a URL plus selectors, the service returns the rendered HTML for the caller
+to parse.
+
+> Authoring requests (e.g. an LLM generating calls)? See
+> [`CLAUDE.md`](./CLAUDE.md) for a task-oriented option reference and recipes.
+
+## Endpoints
+
+| Method & path | Purpose | Response |
+| --- | --- | --- |
+| `GET /healthcheck` | liveness | `200 OK` |
+| `POST /api/htmlDom/url` | rendered DOM of a URL (optionally after a click sequence) | `text/html` or `application/json` |
+| `POST /api/screenshot/url` | PNG screenshot of a URL | `image/png` |
+| `POST /api/screenshot/html` | PNG screenshot of supplied HTML | `image/png` |
+| `GET /test/*` | static test harness | files |
+
+All `POST` bodies are JSON. Requests may carry an `X-API-Key` header (sent by
+clients by convention); the service is intended for in-cluster use and does not
+currently enforce it.
+
+---
+
+## `POST /api/htmlDom/url`
+
+Navigates to `url`, optionally waits / clicks, and returns the rendered HTML.
+
+### Request body
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `url` | string | — (required) | Page to render. |
+| `waitUntil` | `"load"` \| `"domcontentloaded"` \| `"networkidle"` \| `"commit"` | `"networkidle"` | Playwright navigation wait strategy passed to `page.goto`. Use `"load"`/`"domcontentloaded"` for pages whose background traffic never lets the network go idle. |
+| `timeoutMs` | number | Playwright default (30000) | Timeout for `page.goto` only. **On timeout the request does not fail** — it logs a warning and returns whatever has loaded so far. |
+| `waitForCss` | string | — | After navigation, wait for this selector to become **visible** before capturing. See the timeout note below. |
+| `filterCss` | string | — | Return only this element's `innerHTML` instead of the whole page. **Single-block path only** (see below). |
+| `clickSchedule` | array of `{ selector, delayMs }` | — | Perform a sequence of clicks and return **one DOM block per state**. Switches the response to JSON. |
+
+### Two response shapes
+
+**1. Without `clickSchedule` (single-block, legacy):** returns `text/html`.
+- If `waitForCss` is set, the service waits for it with Playwright's **strict
+  30s timeout**; if it never appears the request **500s**.
+- If `filterCss` is set, the response is that element's `innerHTML`. This uses a
+  **strict locator** — if `filterCss` matches **zero or more than one** element
+  the request **500s**. Use a selector that resolves to exactly one node.
+- Otherwise the response is the full `page.content()`.
+
+**2. With a non-empty `clickSchedule` (multi-block):** returns
+`application/json` `{ "doms": [ "<html>", ... ] }`.
+- For *N* click steps you get **N+1** blocks: index `0` is the page before any
+  click; index `i` is the page after click `i` and its `delayMs` settle wait.
+- Each block is the **full page** (`page.content()`); `filterCss` is **not**
+  applied — the caller scopes/extracts each block itself.
+- `waitForCss` (if given) is awaited **tolerantly** here — a timeout logs a
+  warning and proceeds (consent-gated content often isn't visible until a click).
+- Clicks are **best-effort**: a missing/failed selector logs a warning and the
+  sequence continues (it does **not** 500). Each click uses a 10s timeout; each
+  step waits `delayMs` (default 1000ms) afterwards.
+
+`clickSchedule` is for content that only appears after interaction —
+dismissing a cookie banner, "Load more", or paging "Next" through a list. Items
+in the schedule may carry extra fields (e.g. `harvest`, per-step selectors); the
+service ignores everything except `selector` and `delayMs`.
+
+### Examples
+
+Simplest — wait for the network to settle, return the whole DOM:
+
+```sh
+curl -X POST http://localhost:3000/api/htmlDom/url \
+  -H 'Content-Type: application/json' -H 'X-API-Key: <key>' \
+  -d '{"url":"https://example.com/news"}'
+```
+
+Wait for a selector, return a scoped fragment (single-block path):
+
+```json
+{ "url": "https://example.com/news",
+  "waitForCss": "ul.results",
+  "filterCss": "ul.results",
+  "waitUntil": "networkidle",
+  "timeoutMs": 30000 }
+```
+
+Paginate — return page 1 plus 4 "Next" pages as 5 DOM blocks:
+
+```json
+{ "url": "https://www.fda.gov/news-events/fda-newsroom/press-announcements",
+  "waitUntil": "networkidle", "timeoutMs": 30000,
+  "clickSchedule": [
+    { "selector": "li.pager__item--next a", "delayMs": 3000 },
+    { "selector": "li.pager__item--next a", "delayMs": 3000 },
+    { "selector": "li.pager__item--next a", "delayMs": 3000 },
+    { "selector": "li.pager__item--next a", "delayMs": 3000 }
+  ] }
+```
+
+→ `{ "doms": [ "<page1>", "<page2>", "<page3>", "<page4>", "<page5>" ] }`
+
+---
+
+## `POST /api/screenshot/url` and `/api/screenshot/html`
+
+Render to a PNG (`image/png`).
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `width`, `height` | string/number | Viewport size (required). |
+| `url` | string | `/url` only — page to screenshot. |
+| `html` | string | `/html` only — HTML to `setContent` and screenshot. Body limit `server:postLimit` (default `10mb`). |
+| `transparent` | `"true"`\|`"false"` | Default `"true"` — omit background. |
+
+Both navigate/`setContent` with `waitUntil: "networkidle"` and capture a PNG.
+
+---
+
+## Configuration
+
+Config is layered (lowest → highest precedence) by
+[`hs.utils`](https://github.com/Hikari-Systems/hs-utils-rs): `config.json` →
+`${CONFIG_PATH:-/sandbox}/config.json` overlay → environment variables with `__`
+as the path separator (e.g. `screenshot__stealth=false`).
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `server:port` | `3000` | Listen port. |
+| `server:postLimit` | `"10mb"` | Max body size for `/api/screenshot/html`. |
+| `log:level` | `info` | Log level (`debug` logs each request). |
+| `log:showHtml` | `false` | Log full HTML on screenshot/html (debug). |
+| `screenshot:stealth` | `true` | Anti-bot evasion: realistic UA/locale/timezone, an evasion init script, and the **full Chromium** build. |
+| `screenshot:browserChannel` | `"chromium"` | In stealth mode, the Playwright channel to launch. Set to `""` to use the lightweight `headless_shell` instead of full Chromium. |
+| `screenshot:userAgent` | `""` | Override the stealth User-Agent. |
+| `screenshot:locale` | `"en-US"` | Stealth context locale + `Accept-Language`. |
+| `screenshot:timezone` | `"America/New_York"` | Stealth context timezone. |
+| `screenshot:minHostIntervalMs` | `1500` | Per-host politeness throttle (min gap between requests to the same host). |
+
+### Stealth vs headless shell
+
+In **stealth** mode (the default) the service launches the full Chromium build
+(`channel: 'chromium'`) because the lightweight `headless_shell` has a distinct,
+detectable fingerprint. Full Chromium needs a complete graphics/sandbox stack; in
+some constrained environments (e.g. certain WSL2 containers) it can fail to
+launch with `browserType.launch: ... browser has been closed`. If you hit that,
+either run non-stealth (`screenshot__stealth=false`) or keep stealth but use the
+shell (`screenshot__browserChannel=""`).
+
+## Develop & run
+
+```sh
+npm ci
+npm run build           # tsc -> es5/
+npm run build:esbuild   # bundle es5/ -> dist/server.bundle.js
+npm test                # jest
+npm start               # node es5/server.js
+```
+
+```sh
+docker compose up --build
+```
+
+CI builds a multi-arch image to `ghcr.io/hikari-systems/screenshot-service:<branch>`
+(and `:latest`, `:<sha>`) on push.

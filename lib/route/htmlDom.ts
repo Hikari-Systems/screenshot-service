@@ -5,7 +5,14 @@ import {
   logging,
 } from '@hikari-systems/hs.utils';
 import express from 'express';
+import { Page } from 'playwright';
 import { createPage, launchBrowser, throttleHost } from '../browser';
+import {
+  ClickStep,
+  DEFAULT_CLICK_TIMEOUT_MS,
+  DEFAULT_STEP_DELAY_MS,
+  normalizeClickSchedule,
+} from '../clickSchedule';
 
 const log = logging('routes:htmlDom');
 
@@ -16,21 +23,29 @@ router.post(
   express.json(),
   express.urlencoded({ extended: true }),
   async (req: LocalRequest, res: LocalResponse, next: LocalNextFunction) => {
-    const { url, waitForCss, filterCss, waitUntil, timeoutMs } = req.body as {
-      url: string;
-      waitForCss?: string;
-      filterCss?: string;
-      // Playwright navigation wait strategy. Defaults to 'networkidle' for
-      // backward compatibility, but callers can pass 'domcontentloaded'/'load'
-      // for pages whose background traffic never lets the network go idle.
-      waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
-      timeoutMs?: number;
-    };
+    const { url, waitForCss, filterCss, waitUntil, timeoutMs, clickSchedule } =
+      req.body as {
+        url: string;
+        waitForCss?: string;
+        filterCss?: string;
+        // Playwright navigation wait strategy. Defaults to 'networkidle' for
+        // backward compatibility, but callers can pass 'domcontentloaded'/'load'
+        // for pages whose background traffic never lets the network go idle.
+        waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+        timeoutMs?: number;
+        // Optional sequence of clicks. When present, the endpoint returns one
+        // DOM block per state — the initial page plus one after each click —
+        // as JSON `{ doms: [...] }`, so callers can extract from (and exclude)
+        // each step independently (cookie consent, "Load more", "Next page",
+        // ad interstitials). Absent → the legacy single text/html response.
+        clickSchedule?: unknown;
+      };
 
     const goWaitUntil = waitUntil || 'networkidle';
+    const steps = normalizeClickSchedule(clickSchedule);
 
     log.debug(
-      `HTML DOM request for url: ${url} filterCss: ${filterCss} waitForCss: ${waitForCss} waitUntil: ${goWaitUntil}`,
+      `HTML DOM request for url: ${url} filterCss: ${filterCss} waitForCss: ${waitForCss} waitUntil: ${goWaitUntil} clicks: ${steps.length}`,
     );
 
     try {
@@ -50,6 +65,15 @@ router.post(
           `goto wait '${goWaitUntil}' did not settle for ${url}: ${navErr?.message}`,
         );
       }
+
+      // ── Click-schedule path: N clicks → N+1 full-DOM blocks ──────────────
+      if (steps.length > 0) {
+        const doms = await runClickSchedule(page, url, waitForCss, steps);
+        await browser.close();
+        return res.status(200).json({ doms });
+      }
+
+      // ── Legacy single-block path (unchanged) ─────────────────────────────
       if (waitForCss && waitForCss.trim() !== '') {
         await page.waitForSelector(waitForCss, { state: 'visible' });
       }
@@ -71,5 +95,49 @@ router.post(
     }
   },
 );
+
+/**
+ * Drive the click schedule and capture the DOM at each state.
+ *
+ * Returns `steps.length + 1` full-page HTML strings: index 0 is the page before
+ * any click, index i is the page after click i and its settle delay. Both the
+ * pre-capture `waitForCss` wait and each click are best-effort (logged + skipped
+ * on failure) — a click-gated flow shouldn't 500 because a banner was already
+ * gone or a selector was momentarily absent. Scoping (filterCss) and the
+ * harvest/exclude decision are the caller's job, applied per block downstream.
+ */
+async function runClickSchedule(
+  page: Page,
+  url: string,
+  waitForCss: string | undefined,
+  steps: ClickStep[],
+): Promise<string[]> {
+  if (waitForCss && waitForCss.trim() !== '') {
+    try {
+      await page.waitForSelector(waitForCss, { state: 'visible' });
+    } catch (e: any) {
+      log.warn(
+        `waitForCss '${waitForCss}' not visible before clicks for ${url}: ${e?.message}`,
+      );
+    }
+  }
+
+  const doms: string[] = [await page.content()];
+  for (const [i, step] of steps.entries()) {
+    try {
+      await page
+        .locator(step.selector)
+        .first()
+        .click({ timeout: DEFAULT_CLICK_TIMEOUT_MS });
+    } catch (e: any) {
+      log.warn(
+        `clickSchedule step ${i} '${step.selector}' did not click for ${url}: ${e?.message}`,
+      );
+    }
+    await page.waitForTimeout(step.delayMs ?? DEFAULT_STEP_DELAY_MS);
+    doms.push(await page.content());
+  }
+  return doms;
+}
 
 export default router;
