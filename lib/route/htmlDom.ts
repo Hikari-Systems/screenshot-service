@@ -33,11 +33,12 @@ router.post(
         // for pages whose background traffic never lets the network go idle.
         waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
         timeoutMs?: number;
-        // Optional sequence of clicks. When present, the endpoint returns one
-        // DOM block per state — the initial page plus one after each click —
-        // as JSON `{ doms: [...] }`, so callers can extract from (and exclude)
-        // each step independently (cookie consent, "Load more", "Next page",
-        // ad interstitials). Absent → the legacy single text/html response.
+        // Optional sequence of actions (`click` or `scroll`). When present, the
+        // endpoint returns one DOM block per state — the initial page plus one
+        // after each action — as JSON `{ doms: [...] }`, so callers can extract
+        // from (and exclude) each step independently (cookie consent, "Load
+        // more", "Next page", ad interstitials, and infinite-scroll via one or
+        // more `scroll` steps). Absent → the legacy single text/html response.
         clickSchedule?: unknown;
       };
 
@@ -125,13 +126,30 @@ async function runClickSchedule(
   const doms: string[] = [await page.content()];
   for (const [i, step] of steps.entries()) {
     try {
-      await page
-        .locator(step.selector)
-        .first()
-        .click({ timeout: DEFAULT_CLICK_TIMEOUT_MS });
+      if (step.action === 'scroll') {
+        if (step.selector) {
+          // Scroll a specific element into view (in-page scroll containers).
+          await page
+            .locator(step.selector)
+            .first()
+            .scrollIntoViewIfNeeded({ timeout: DEFAULT_CLICK_TIMEOUT_MS });
+        } else {
+          // Scroll the window to the bottom to trigger infinite-scroll /
+          // lazy loading (IntersectionObserver, scroll-event handlers). Passed
+          // as a string so it type-checks in this DOM-less server project.
+          await page.evaluate(
+            'window.scrollTo(0, document.body.scrollHeight)',
+          );
+        }
+      } else {
+        await page
+          .locator(step.selector)
+          .first()
+          .click({ timeout: DEFAULT_CLICK_TIMEOUT_MS });
+      }
     } catch (e: any) {
       log.warn(
-        `clickSchedule step ${i} '${step.selector}' did not click for ${url}: ${e?.message}`,
+        `clickSchedule step ${i} (${step.action} '${step.selector}') failed for ${url}: ${e?.message}`,
       );
     }
     await page.waitForTimeout(step.delayMs ?? DEFAULT_STEP_DELAY_MS);

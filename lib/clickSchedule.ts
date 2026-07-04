@@ -1,13 +1,22 @@
 /**
  * Click-schedule parsing for the htmlDom endpoint.
  *
- * A click schedule is an ordered list of clicks the renderer performs after
- * navigation; the endpoint captures one DOM block before any click and one
+ * A click schedule is an ordered list of actions the renderer performs after
+ * navigation; the endpoint captures one DOM block before any action and one
  * after each, so callers can extract from (and exclude) each state.
+ *
+ * Each step is either a `click` (click `selector`) or a `scroll` (scroll the
+ * page — or `selector` into view — to trigger infinite-scroll / lazy loading).
+ * A schedule of several `scroll` steps progressively loads more content; the
+ * caller harvests all blocks and dedupes.
  */
 
-/** One step of a click schedule: click `selector`, then wait `delayMs`. */
+/** One step of a schedule. `action` defaults to `click`. */
 export interface ClickStep {
+  action: 'click' | 'scroll';
+  // Required for `click`. For `scroll` it is optional: when present the element
+  // is scrolled into view (for in-page scroll containers); when absent the
+  // window is scrolled to the bottom.
   selector: string;
   delayMs?: number;
 }
@@ -23,19 +32,22 @@ export const DEFAULT_STEP_DELAY_MS = 1000;
  *
  * Callers (e.g. the Rust rss-converter, whose config loader stringifies all
  * scalar leaves) may send `delayMs` as a string — `Number()` handles both.
- * Entries without a usable `selector` are dropped. Returns `[]` for anything
- * that isn't a non-empty array, which selects the legacy single-DOM path.
+ * `click` entries without a usable `selector` are dropped; `scroll` entries are
+ * kept regardless (their selector is optional). Returns `[]` for anything that
+ * isn't a non-empty array, which selects the legacy single-DOM path.
  */
 export function normalizeClickSchedule(raw: unknown): ClickStep[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .map((s) => {
+      const action: ClickStep['action'] = s?.action === 'scroll' ? 'scroll' : 'click';
       const selector = typeof s?.selector === 'string' ? s.selector.trim() : '';
       const n = Number(s?.delayMs);
       return {
+        action,
         selector,
         delayMs: Number.isFinite(n) && n >= 0 ? n : undefined,
       };
     })
-    .filter((s) => s.selector !== '');
+    .filter((s) => s.action === 'scroll' || s.selector !== '');
 }
