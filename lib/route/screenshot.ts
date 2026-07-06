@@ -43,18 +43,22 @@ router.post(
           '--single-process',
         ],
       });
-      const page = await browser.newPage({
-        viewport: { width: Number(width), height: Number(height) },
-      });
-      await page.setContent(html, { waitUntil: 'networkidle' });
-      const screenshotBuffer = await page.screenshot({
-        type: 'png',
-        omitBackground: (transparent || 'true') === 'true',
-      });
-      await browser.close();
+      try {
+        const page = await browser.newPage({
+          viewport: { width: Number(width), height: Number(height) },
+        });
+        await page.setContent(html, { waitUntil: 'networkidle' });
+        const screenshotBuffer = await page.screenshot({
+          type: 'png',
+          omitBackground: (transparent || 'true') === 'true',
+        });
 
-      res.set('Content-Type', 'image/png');
-      return res.status(200).send(screenshotBuffer);
+        res.set('Content-Type', 'image/png');
+        return res.status(200).send(screenshotBuffer);
+      } finally {
+        // Always close so the Chromium process tree can't leak on the error path.
+        await browser.close().catch(() => {});
+      }
     } catch (err: any) {
       log.error('Error generating screenshot from html', err);
       return next(err);
@@ -79,18 +83,22 @@ router.post(
     try {
       await throttleHost(url);
       const browser = await launchBrowser();
-      const { page } = await createPage(browser, {
-        viewport: { width: Number(width), height: Number(height) },
-      });
-      await page.goto(url, { waitUntil: 'networkidle' });
-      const screenshotBuffer = await page.screenshot({
-        type: 'png',
-        omitBackground: (transparent || 'true') === 'true',
-      });
-      await browser.close();
+      try {
+        const { page } = await createPage(browser, {
+          viewport: { width: Number(width), height: Number(height) },
+        });
+        await page.goto(url, { waitUntil: 'networkidle' });
+        const screenshotBuffer = await page.screenshot({
+          type: 'png',
+          omitBackground: (transparent || 'true') === 'true',
+        });
 
-      res.set('Content-Type', 'image/png');
-      return res.status(200).send(screenshotBuffer);
+        res.set('Content-Type', 'image/png');
+        return res.status(200).send(screenshotBuffer);
+      } finally {
+        // Always close so the Chromium process tree can't leak on the error path.
+        await browser.close().catch(() => {});
+      }
     } catch (err: any) {
       log.error('Error generating screenshot from url', err);
       return next(err);

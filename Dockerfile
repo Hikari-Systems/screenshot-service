@@ -48,7 +48,7 @@ COPY --from=builder /app/node_modules/playwright-core /app/node_modules/playwrig
 COPY --from=builder /root/.cache/ms-playwright /ms-playwright
 RUN apt-get update \
     && /app/node /app/node_modules/playwright-core/cli.js install-deps chromium \
-    && apt-get install -y --no-install-recommends ca-certificates fonts-liberation \
+    && apt-get install -y --no-install-recommends ca-certificates fonts-liberation tini \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/dist/* /app/dist/
@@ -58,4 +58,10 @@ RUN echo '{ "name": "screenshot-service", "version": "develop" }' > /package.jso
 
 USER nobody
 
+# tini as PID 1 reaps the Chromium helper processes Playwright leaves reparented to
+# init when a browser is closed. Without an init, `node` (the app) never wait()s
+# them, so they accumulate as zombies until the container's pids cgroup cap is hit
+# and every subsequent chromium launch fails with `spawn ... EAGAIN`. `-g` forwards
+# signals to the whole process group for a clean shutdown.
+ENTRYPOINT ["/usr/bin/tini", "-g", "--"]
 CMD ["/app/node", "/app/dist/server.bundle.js"]

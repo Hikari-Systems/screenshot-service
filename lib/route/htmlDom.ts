@@ -159,50 +159,58 @@ router.post(
     try {
       await throttleHost(url);
       const browser = await launchBrowser();
-      const { page } = await createPage(browser);
       try {
-        await page.goto(url, {
-          waitUntil: goWaitUntil,
-          ...(timeoutMs && timeoutMs > 0 ? { timeout: timeoutMs } : {}),
-        });
-      } catch (navErr: any) {
-        // Some pages never reach the requested wait state (e.g. continuous
-        // background requests prevent 'networkidle'). Return whatever has
-        // loaded rather than failing the whole request.
-        log.warn(
-          `goto wait '${goWaitUntil}' did not settle for ${url}: ${navErr?.message}`,
-        );
+        const { page } = await createPage(browser);
+        try {
+          await page.goto(url, {
+            waitUntil: goWaitUntil,
+            ...(timeoutMs && timeoutMs > 0 ? { timeout: timeoutMs } : {}),
+          });
+        } catch (navErr: any) {
+          // Some pages never reach the requested wait state (e.g. continuous
+          // background requests prevent 'networkidle'). Return whatever has
+          // loaded rather than failing the whole request.
+          log.warn(
+            `goto wait '${goWaitUntil}' did not settle for ${url}: ${navErr?.message}`,
+          );
+        }
+
+        // ── Click-schedule path: N clicks → N+1 full-DOM blocks ──────────────
+        if (steps.length > 0) {
+          const doms = await runClickSchedule(
+            page,
+            url,
+            waitForCss,
+            steps,
+            expandShadow,
+          );
+          return res.status(200).json({ doms });
+        }
+
+        // ── Legacy single-block path (unchanged) ─────────────────────────────
+        if (waitForCss && waitForCss.trim() !== '') {
+          await page.waitForSelector(waitForCss, { state: 'visible' });
+        }
+
+        let htmlDom: string;
+        if (filterCss && filterCss.trim() !== '') {
+          htmlDom = await page
+            .locator(filterCss)
+            .evaluate((el) => el.innerHTML);
+        } else {
+          htmlDom = await serializeDom(page, expandShadow);
+        }
+
+        res.set('Content-Type', 'text/html');
+        return res.status(200).send(htmlDom);
+      } finally {
+        // Always tear the browser down — on the success returns above and on any
+        // throw (waitForSelector, serialize, filterCss evaluate, …). Otherwise a
+        // failed render orphans its Chromium process tree, which piles up until
+        // the pids cgroup cap is hit and every launch fails EAGAIN. See the tini
+        // note in the Dockerfile for the zombie-reaping half of the fix.
+        await browser.close().catch(() => {});
       }
-
-      // ── Click-schedule path: N clicks → N+1 full-DOM blocks ──────────────
-      if (steps.length > 0) {
-        const doms = await runClickSchedule(
-          page,
-          url,
-          waitForCss,
-          steps,
-          expandShadow,
-        );
-        await browser.close();
-        return res.status(200).json({ doms });
-      }
-
-      // ── Legacy single-block path (unchanged) ─────────────────────────────
-      if (waitForCss && waitForCss.trim() !== '') {
-        await page.waitForSelector(waitForCss, { state: 'visible' });
-      }
-
-      let htmlDom: string;
-      if (filterCss && filterCss.trim() !== '') {
-        htmlDom = await page.locator(filterCss).evaluate((el) => el.innerHTML);
-      } else {
-        htmlDom = await serializeDom(page, expandShadow);
-      }
-
-      await browser.close();
-
-      res.set('Content-Type', 'text/html');
-      return res.status(200).send(htmlDom);
     } catch (err: any) {
       log.error('Error generating HTML DOM from url', err);
       return next(err);
