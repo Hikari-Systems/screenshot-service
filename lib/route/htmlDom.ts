@@ -54,19 +54,51 @@ const SERIALIZE_WITH_SHADOW = `(() => {
   return '<!DOCTYPE html>' + ser(document.documentElement);
 })()`;
 
+// page.content() (and the in-page serializer) can throw transiently when the page
+// begins a client-side navigation between goto settling and serialization — even
+// after `networkidle`, a JS redirect / meta-refresh / SPA route swap tears down
+// the execution context and Playwright reports "Unable to retrieve content
+// because the page is navigating and changing the content". Left unhandled this
+// surfaces as an HTTP 500. Wait for the page to settle and retry a few times
+// before giving up, so a mid-flight navigation yields the post-navigation DOM
+// instead of an error.
+async function contentWithRetry(page: Page): Promise<string> {
+  let lastErr: any;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await page.content();
+    } catch (e: any) {
+      lastErr = e;
+      if (!/navigating and changing the content/i.test(e?.message || '')) {
+        throw e;
+      }
+      log.warn(
+        `page.content() during navigation (attempt ${attempt + 1}); waiting for settle`,
+      );
+      try {
+        await page.waitForLoadState('domcontentloaded', { timeout: 5000 });
+      } catch {
+        // Ignore settle-wait failure and retry the content read anyway.
+      }
+    }
+  }
+  throw lastErr;
+}
+
 // Serialize the page DOM. When `expandShadow` is false (the default) this is just
 // the native page.content(). When true, open shadow roots are inlined so content
 // rendered by web components (e.g. Vue `defineCustomElement`) is captured — with a
 // fallback to page.content() if the in-page serializer throws, so it can never
 // regress a fetch that previously worked. Shadow expansion is opt-in per request
 // (body flag `expandShadowDom`) because the custom serializer is marginally more
-// expensive and only a small minority of pages need it.
+// expensive and only a small minority of pages need it. Both paths retry through
+// `contentWithRetry` so a client-side navigation in flight doesn't 500 the request.
 async function serializeDom(
   page: Page,
   expandShadow: boolean,
 ): Promise<string> {
   if (!expandShadow) {
-    return page.content();
+    return contentWithRetry(page);
   }
   try {
     const html = await page.evaluate(SERIALIZE_WITH_SHADOW);
@@ -76,7 +108,7 @@ async function serializeDom(
   } catch (e: any) {
     log.warn(`shadow-DOM serialize failed, falling back to page.content(): ${e?.message}`);
   }
-  return page.content();
+  return contentWithRetry(page);
 }
 
 router.post(
