@@ -120,7 +120,8 @@ honours the `server:postLimit` body cap (default `10mb`).
 
 These are service config (not per-request): `screenshot:stealth`,
 `screenshot:browserChannel`, `screenshot:userAgent`, `screenshot:locale`,
-`screenshot:timezone`, `screenshot:minHostIntervalMs`, `server:postLimit`. Set via
+`screenshot:timezone`, `screenshot:minHostIntervalMs`, `server:postLimit`,
+`healthcheck:tmpMaxUsedPercent` (default 90; `/healthcheck` 503s above it). Set via
 `config.json`, the `/sandbox` overlay, or `__`-separated env vars
 (`screenshot__stealth=false`). See README for the full table.
 

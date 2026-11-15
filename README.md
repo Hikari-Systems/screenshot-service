@@ -17,7 +17,7 @@ to parse.
 
 | Method & path | Purpose | Response |
 | --- | --- | --- |
-| `GET /healthcheck` | liveness | `200 OK` |
+| `GET /healthcheck` | liveness; `503` once the temp dir is fuller than `healthcheck:tmpMaxUsedPercent` | `200 OK` |
 | `POST /api/htmlDom/url` | rendered DOM of a URL (optionally after a click sequence) | `text/html` or `application/json` |
 | `POST /api/screenshot/url` | PNG screenshot of a URL | `image/png` |
 | `POST /api/screenshot/html` | PNG screenshot of supplied HTML | `image/png` |
@@ -142,6 +142,7 @@ as the path separator (e.g. `screenshot__stealth=false`).
 | `screenshot:locale` | `"en-US"` | Stealth context locale + `Accept-Language`. |
 | `screenshot:timezone` | `"America/New_York"` | Stealth context timezone. |
 | `screenshot:minHostIntervalMs` | `1500` | Per-host politeness throttle (min gap between requests to the same host). |
+| `healthcheck:tmpMaxUsedPercent` | `90` | `/healthcheck` returns 503 once the temp dir (the `/tmp` tmpfs) is this % full, so the runtime can restart the container. `0` disables. Env: `healthcheck__tmpMaxUsedPercent`. |
 
 ### Stealth vs headless shell
 
