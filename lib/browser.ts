@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { config, logging } from '@hikari-systems/hs.utils';
 import {
   Browser,
@@ -113,7 +117,30 @@ export const launchBrowser = async (
     const channel = configString('screenshot:browserChannel', 'chromium');
     if (channel) opts.channel = channel;
   }
-  return chromium.launch(opts);
+
+  // Chromium leaves an org.chromium.Chromium.* singleton dir in TMPDIR and a
+  // profile under $XDG_CONFIG_HOME on every launch, and doesn't remove them on
+  // close. One launch per request fills the container's small /tmp tmpfs within
+  // a day or so, after which every launch dies with ENOSPC. Give each launch its
+  // own scratch dir and delete it when the browser goes away, on every path.
+  const scratch = await mkdtemp(join(tmpdir(), 'chromium-run-'));
+  opts.env = {
+    ...process.env,
+    TMPDIR: scratch,
+    XDG_CONFIG_HOME: scratch,
+    XDG_CACHE_HOME: scratch,
+  };
+  const cleanup = () =>
+    rm(scratch, { recursive: true, force: true }).catch(() => {});
+  let browser: Browser;
+  try {
+    browser = await chromium.launch(opts);
+  } catch (e) {
+    await cleanup();
+    throw e;
+  }
+  browser.on('disconnected', cleanup);
+  return browser;
 };
 
 interface PageOptions {
