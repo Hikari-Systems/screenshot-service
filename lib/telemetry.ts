@@ -157,6 +157,9 @@ export const inSpan = async <T>(
   });
 
 const MAX_EVENTS = 20;
+// Chromium's error for a request aborted as blockedbyclient; under Playwright
+// it reads "net::ERR_BLOCKED_BY_CLIENT.Inspector", so match the prefix.
+const BLOCKED = 'net::ERR_BLOCKED_BY_CLIENT';
 
 /**
  * What the browser saw, recorded on the render span from the Node side:
@@ -179,7 +182,7 @@ export const observePage = (page: Page, span: Span) => {
   });
   page.on('requestfailed', (r) => {
     // Aborted on purpose by installBlocking: counted, not reported.
-    if (r.failure()?.errorText === 'net::ERR_BLOCKED_BY_CLIENT') {
+    if ((r.failure()?.errorText || '').startsWith(BLOCKED)) {
       blocked += 1;
       return;
     }
@@ -203,7 +206,9 @@ export const observePage = (page: Page, span: Span) => {
     }
   });
   page.on('console', (m) => {
-    if (m.type() === 'error')
+    // A blocked request also logs "Failed to load resource: net::ERR_BLOCKED…";
+    // that's ours, not the page's, so it isn't reported.
+    if (m.type() === 'error' && !m.text().includes(BLOCKED))
       event('browser.console_error', { message: m.text().slice(0, 300) });
   });
   page.on('pageerror', (e) =>
