@@ -168,6 +168,7 @@ const MAX_EVENTS = 20;
 export const observePage = (page: Page, span: Span) => {
   let requests = 0;
   let failed = 0;
+  let blocked = 0;
   let events = 0;
   const event = (name: string, attrs: Attributes) => {
     if (events < MAX_EVENTS) span.addEvent(name, attrs);
@@ -177,6 +178,11 @@ export const observePage = (page: Page, span: Span) => {
     requests += 1;
   });
   page.on('requestfailed', (r) => {
+    // Aborted on purpose by installBlocking: counted, not reported.
+    if (r.failure()?.errorText === 'net::ERR_BLOCKED_BY_CLIENT') {
+      blocked += 1;
+      return;
+    }
     failed += 1;
     let host = '';
     try {
@@ -208,6 +214,7 @@ export const observePage = (page: Page, span: Span) => {
   return async () => {
     span.setAttribute('browser.requests', requests);
     span.setAttribute('browser.requests_failed', failed);
+    span.setAttribute('browser.requests_blocked', blocked);
     if (events > MAX_EVENTS)
       span.setAttribute('browser.events_dropped', events - MAX_EVENTS);
     try {

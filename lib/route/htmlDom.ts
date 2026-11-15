@@ -2,6 +2,7 @@ import {
   LocalNextFunction,
   LocalRequest,
   LocalResponse,
+  config,
   logging,
 } from '@hikari-systems/hs.utils';
 import express from 'express';
@@ -16,6 +17,7 @@ import {
 } from '../clickSchedule';
 
 const log = logging('routes:htmlDom');
+const { configString } = config;
 
 const router = express.Router();
 
@@ -203,6 +205,7 @@ router.post(
       timeoutMs,
       clickSchedule,
       expandShadowDom,
+      blockResources,
     } = req.body as {
       url: string;
       waitForCss?: string;
@@ -225,9 +228,19 @@ router.post(
       // page.content() is cheaper. Applies to both the single-block and
       // clickSchedule paths.
       expandShadowDom?: boolean;
+      // Opt-out: false loads images, fonts, media and trackers too (see
+      // installBlocking). Defaults to blocking them for DOM renders.
+      blockResources?: boolean;
     };
 
-    const goWaitUntil = waitUntil || 'networkidle';
+    // A caller's waitUntil (rss-converter sends a publisher's own setting)
+    // wins; otherwise the service-wide default.
+    const goWaitUntil =
+      waitUntil ||
+      (configString('screenshot:waitUntil', 'networkidle') as NonNullable<
+        typeof waitUntil
+      >);
+    const block = blockResources === false ? 'none' : 'dom';
     const steps = normalizeClickSchedule(clickSchedule);
     const expandShadow = expandShadowDom === true;
 
@@ -245,6 +258,7 @@ router.post(
           'browser.wait_for_css': waitForCss || '',
           'browser.filter_css': filterCss || '',
           'browser.click_steps': steps.length,
+          'browser.block': block,
         },
         async (span) => {
           const browser = await inSpan('browser.launch', {}, () =>
@@ -252,7 +266,7 @@ router.post(
           );
           let finish: (() => Promise<void>) | undefined;
           try {
-            const { page } = await createPage(browser);
+            const { page } = await createPage(browser, { block });
             finish = observePage(page, span);
             try {
               await page.goto(url, {

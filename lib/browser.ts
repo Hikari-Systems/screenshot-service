@@ -143,8 +143,95 @@ export const launchBrowser = async (
   return browser;
 };
 
+// ---------------------------------------------------------------------------
+// Request blocking. A DOM render only needs the document, its scripts, styles
+// and data calls: images, fonts and media are pure cost (bandwidth, decode
+// CPU, and requests that keep 'networkidle' from settling). Analytics and ad
+// beacons are cost for every render, PNG ones included. Blocked requests are
+// aborted as `blockedbyclient`, which is what an ad blocker looks like to the
+// page, and are counted separately from real failures in the render span.
+// ---------------------------------------------------------------------------
+
+/** What to block: `dom` = heavy resource types + trackers, `trackers` = trackers only. */
+export type BlockMode = 'dom' | 'trackers' | 'none';
+
+const DEFAULT_BLOCK_TYPES = 'image,font,media';
+const DEFAULT_BLOCK_HOSTS = [
+  // analytics / tag managers
+  'googletagmanager.com',
+  'google-analytics.com',
+  'analytics.google.com',
+  'hotjar.com',
+  'clarity.ms',
+  'cdn.segment.com',
+  'api.segment.io',
+  'cdn.heapanalytics.com',
+  'fullstory.com',
+  'mouseflow.com',
+  'script.crazyegg.com',
+  'js-agent.newrelic.com',
+  'bam.nr-data.net',
+  'demdex.net',
+  'omtrdc.net',
+  'scorecardresearch.com',
+  'quantserve.com',
+  // ads / conversion pixels
+  'doubleclick.net',
+  'googlesyndication.com',
+  'googleadservices.com',
+  'connect.facebook.net',
+  'snap.licdn.com',
+  'px.ads.linkedin.com',
+  'bat.bing.com',
+  'static.ads-twitter.com',
+  'analytics.tiktok.com',
+  'adsrvr.org',
+].join(',');
+
+const csv = (s: string): string[] =>
+  s
+    .split(',')
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+
+const hostBlocked = (host: string, hosts: string[]): boolean =>
+  hosts.some((h) => host === h || host.endsWith(`.${h}`));
+
+export const installBlocking = async (
+  context: BrowserContext,
+  mode: BlockMode,
+): Promise<void> => {
+  if (mode === 'none' || !configBoolean('screenshot:blockResources', true)) {
+    return;
+  }
+  const types = new Set(
+    mode === 'dom'
+      ? csv(configString('screenshot:blockResourceTypes', DEFAULT_BLOCK_TYPES))
+      : [],
+  );
+  const hosts = csv(configString('screenshot:blockHosts', DEFAULT_BLOCK_HOSTS));
+  await context.route('**/*', (route) => {
+    const req = route.request();
+    let host = '';
+    try {
+      host = new URL(req.url()).hostname.toLowerCase();
+    } catch {
+      /* data: and the like: never blocked */
+    }
+    // The page's own document is never blocked, whatever its type.
+    if (
+      !req.isNavigationRequest() &&
+      (types.has(req.resourceType()) || (host && hostBlocked(host, hosts)))
+    ) {
+      return route.abort('blockedbyclient');
+    }
+    return route.fallback();
+  });
+};
+
 interface PageOptions {
   viewport?: { width: number; height: number };
+  block?: BlockMode;
 }
 
 /**
@@ -154,13 +241,13 @@ interface PageOptions {
  */
 export const createPage = async (
   browser: Browser,
-  { viewport }: PageOptions = {},
+  { viewport, block = 'none' }: PageOptions = {},
 ): Promise<{ context: BrowserContext; page: Page }> => {
   if (!stealthEnabled()) {
-    const page = viewport
-      ? await browser.newPage({ viewport })
-      : await browser.newPage();
-    return { context: page.context(), page };
+    const context = await browser.newContext(viewport ? { viewport } : {});
+    await installBlocking(context, block);
+    const page = await context.newPage();
+    return { context, page };
   }
 
   const locale = configString('screenshot:locale', 'en-US');
@@ -172,6 +259,7 @@ export const createPage = async (
     extraHTTPHeaders: { 'Accept-Language': `${locale},en;q=0.9` },
   });
   await context.addInitScript(STEALTH_INIT);
+  await installBlocking(context, block);
   const page = await context.newPage();
   return { context, page };
 };

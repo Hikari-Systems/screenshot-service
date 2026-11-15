@@ -94,6 +94,8 @@ router.post(
           try {
             const { page } = await createPage(browser, {
               viewport: { width: Number(width), height: Number(height) },
+              // A PNG needs its images and fonts; only trackers go.
+              block: 'trackers',
             });
             finish = observePage(page, span);
             await page.goto(url, { waitUntil: 'networkidle' });

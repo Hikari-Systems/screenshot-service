@@ -25,10 +25,11 @@ send `Content-Type: application/json` and (by convention) `X-API-Key`.
 ```jsonc
 {
   "url": "https://…",          // required
-  "waitUntil": "networkidle",   // load | domcontentloaded | networkidle | commit (default networkidle)
+  "waitUntil": "networkidle",   // load | domcontentloaded | networkidle | commit (default: screenshot:waitUntil, else networkidle)
   "timeoutMs": 30000,           // page.goto timeout ONLY; on timeout returns partial DOM, no error
   "waitForCss": "ul.results",   // wait for selector visible before capture
   "filterCss": "ul.results",    // return this element's innerHTML (single-block path only)
+  "blockResources": true,       // default true: images, fonts, media and tracker hosts aren't loaded; false loads everything
   "clickSchedule": [            // optional; presence switches the response to JSON multi-DOM
     { "selector": "a.next", "delayMs": 1500 }
   ]
@@ -111,6 +112,11 @@ honours the `server:postLimit` body cap (default `10mb`).
 - **Anti-bot blocks** (Akamai/Cloudflare "Access Denied", reCAPTCHA) return a
   200 with a block-page body — not an error. Inspect the DOM; no option fixes a
   hard edge block. Stealth mode helps with soft fingerprinting only.
+- **Blocked resources**: DOM renders don't load images, fonts, media or the
+  tracker hosts in `screenshot:blockHosts` (PNG renders block only the trackers).
+  A page whose list only becomes *visible* once an image loads can then fail a
+  `waitForCss`; send `blockResources: false` for it. The render span counts them
+  as `browser.requests_blocked`.
 - **Per-host throttle** (`screenshot:minHostIntervalMs`, default 1500ms) serialises
   requests to the same host — expect added latency on bursts.
 - **Stealth launch** uses full Chromium and may fail to launch in constrained
@@ -121,7 +127,11 @@ honours the `server:postLimit` body cap (default `10mb`).
 These are service config (not per-request): `screenshot:stealth`,
 `screenshot:browserChannel`, `screenshot:userAgent`, `screenshot:locale`,
 `screenshot:timezone`, `screenshot:minHostIntervalMs`, `server:postLimit`,
-`healthcheck:tmpMaxUsedPercent` (default 90; `/healthcheck` 503s above it).
+`healthcheck:tmpMaxUsedPercent` (default 90; `/healthcheck` 503s above it),
+`screenshot:waitUntil` (default `waitUntil` when the request has none; default
+`networkidle`), `screenshot:blockResources` (default true),
+`screenshot:blockResourceTypes` (default `image,font,media`),
+`screenshot:blockHosts` (comma list, suffix match; defaults in `lib/browser.ts`).
 `otel:enabled`, `otel:endpoint` (OTLP/HTTP base, e.g. `http://otel-collector:4318`),
 `otel:serviceName`, `otel:environment` — same keys as the Rust services. Set via
 `config.json`, the `/sandbox` overlay, or `__`-separated env vars

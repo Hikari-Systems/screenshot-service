@@ -38,7 +38,8 @@ Navigates to `url`, optionally waits / clicks, and returns the rendered HTML.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `url` | string | — (required) | Page to render. |
-| `waitUntil` | `"load"` \| `"domcontentloaded"` \| `"networkidle"` \| `"commit"` | `"networkidle"` | Playwright navigation wait strategy passed to `page.goto`. Use `"load"`/`"domcontentloaded"` for pages whose background traffic never lets the network go idle. |
+| `waitUntil` | `"load"` \| `"domcontentloaded"` \| `"networkidle"` \| `"commit"` | `screenshot:waitUntil`, else `"networkidle"` | Playwright navigation wait strategy passed to `page.goto`. Use `"load"`/`"domcontentloaded"` for pages whose background traffic never lets the network go idle. |
+| `blockResources` | boolean | `true` | Don't load images, fonts, media or tracker hosts (`screenshot:blockHosts`). `false` loads everything, for a page whose content only shows once an image loads. |
 | `timeoutMs` | number | Playwright default (30000) | Timeout for `page.goto` only. **On timeout the request does not fail** — it logs a warning and returns whatever has loaded so far. |
 | `waitForCss` | string | — | After navigation, wait for this selector to become **visible** before capturing. See the timeout note below. |
 | `filterCss` | string | — | Return only this element's `innerHTML` instead of the whole page. **Single-block path only** (see below). |
@@ -142,6 +143,10 @@ as the path separator (e.g. `screenshot__stealth=false`).
 | `screenshot:locale` | `"en-US"` | Stealth context locale + `Accept-Language`. |
 | `screenshot:timezone` | `"America/New_York"` | Stealth context timezone. |
 | `screenshot:minHostIntervalMs` | `1500` | Per-host politeness throttle (min gap between requests to the same host). |
+| `screenshot:waitUntil` | `"networkidle"` | `waitUntil` for DOM renders whose request doesn't set one. |
+| `screenshot:blockResources` | `true` | Block heavy resources and trackers (DOM renders: types + hosts; PNG renders: hosts only). |
+| `screenshot:blockResourceTypes` | `"image,font,media"` | Playwright resource types blocked on DOM renders. |
+| `screenshot:blockHosts` | analytics and ad hosts (see `lib/browser.ts`) | Comma list; a host or any subdomain of it is blocked. |
 | `healthcheck:tmpMaxUsedPercent` | `90` | `/healthcheck` returns 503 once the temp dir (the `/tmp` tmpfs) is this % full, so the runtime can restart the container. `0` disables. Env: `healthcheck__tmpMaxUsedPercent`. |
 
 ### Stealth vs headless shell
