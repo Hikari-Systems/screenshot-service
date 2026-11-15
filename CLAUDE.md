@@ -121,7 +121,9 @@ honours the `server:postLimit` body cap (default `10mb`).
 These are service config (not per-request): `screenshot:stealth`,
 `screenshot:browserChannel`, `screenshot:userAgent`, `screenshot:locale`,
 `screenshot:timezone`, `screenshot:minHostIntervalMs`, `server:postLimit`,
-`healthcheck:tmpMaxUsedPercent` (default 90; `/healthcheck` 503s above it). Set via
+`healthcheck:tmpMaxUsedPercent` (default 90; `/healthcheck` 503s above it).
+`otel:enabled`, `otel:endpoint` (OTLP/HTTP base, e.g. `http://otel-collector:4318`),
+`otel:serviceName`, `otel:environment` — same keys as the Rust services. Set via
 `config.json`, the `/sandbox` overlay, or `__`-separated env vars
 (`screenshot__stealth=false`). See README for the full table.
 
@@ -132,3 +134,7 @@ These are service config (not per-request): `screenshot:stealth`,
 - `lib/route/screenshot.ts` — PNG endpoints.
 - `lib/browser.ts` — `launchBrowser` / `createPage` (stealth) / `throttleHost`.
 - `lib/index.ts` — route wiring.
+- `lib/telemetry.ts` — OTel tracing: server span per request (continues the
+  caller's `traceparent`), `browser.render` / `browser.screenshot` spans with
+  child steps, and what the browser saw (document status, request failures,
+  console errors, timings, bot challenge) as attributes and events.

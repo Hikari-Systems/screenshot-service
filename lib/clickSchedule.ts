@@ -40,7 +40,8 @@ export function normalizeClickSchedule(raw: unknown): ClickStep[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .map((s) => {
-      const action: ClickStep['action'] = s?.action === 'scroll' ? 'scroll' : 'click';
+      const action: ClickStep['action'] =
+        s?.action === 'scroll' ? 'scroll' : 'click';
       const selector = typeof s?.selector === 'string' ? s.selector.trim() : '';
       const n = Number(s?.delayMs);
       return {

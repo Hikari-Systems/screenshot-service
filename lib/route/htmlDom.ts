@@ -7,6 +7,7 @@ import {
 import express from 'express';
 import { Page } from 'playwright';
 import { createPage, launchBrowser, throttleHost } from '../browser';
+import { errorType, inSpan, observePage } from '../telemetry';
 import {
   ClickStep,
   DEFAULT_CLICK_TIMEOUT_MS,
@@ -62,27 +63,28 @@ const SERIALIZE_WITH_SHADOW = `(() => {
 // surfaces as an HTTP 500. Wait for the page to settle and retry a few times
 // before giving up, so a mid-flight navigation yields the post-navigation DOM
 // instead of an error.
-async function contentWithRetry(page: Page): Promise<string> {
-  let lastErr: any;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      return await page.content();
-    } catch (e: any) {
-      lastErr = e;
-      if (!/navigating and changing the content/i.test(e?.message || '')) {
-        throw e;
-      }
-      log.warn(
-        `page.content() during navigation (attempt ${attempt + 1}); waiting for settle`,
-      );
-      try {
-        await page.waitForLoadState('domcontentloaded', { timeout: 5000 });
-      } catch {
-        // Ignore settle-wait failure and retry the content read anyway.
-      }
+const CONTENT_ATTEMPTS = 3;
+
+async function contentWithRetry(page: Page, attempt = 1): Promise<string> {
+  try {
+    return await page.content();
+  } catch (e: any) {
+    if (
+      attempt >= CONTENT_ATTEMPTS ||
+      !/navigating and changing the content/i.test(e?.message || '')
+    ) {
+      throw e;
     }
+    log.warn(
+      `page.content() during navigation (attempt ${attempt}); waiting for settle`,
+    );
+    try {
+      await page.waitForLoadState('domcontentloaded', { timeout: 5000 });
+    } catch {
+      // Ignore settle-wait failure and retry the content read anyway.
+    }
+    return contentWithRetry(page, attempt + 1);
   }
-  throw lastErr;
 }
 
 // Serialize the page DOM. When `expandShadow` is false (the default) this is just
@@ -106,9 +108,86 @@ async function serializeDom(
       return html;
     }
   } catch (e: any) {
-    log.warn(`shadow-DOM serialize failed, falling back to page.content(): ${e?.message}`);
+    log.warn(
+      `shadow-DOM serialize failed, falling back to page.content(): ${e?.message}`,
+    );
   }
   return contentWithRetry(page);
+}
+
+/** One click/scroll step; best-effort, so a failure is logged and skipped. */
+async function runStep(
+  page: Page,
+  url: string,
+  step: ClickStep,
+  i: number,
+): Promise<void> {
+  try {
+    if (step.action === 'scroll') {
+      if (step.selector) {
+        // Scroll a specific element into view (in-page scroll containers).
+        await page
+          .locator(step.selector)
+          .first()
+          .scrollIntoViewIfNeeded({ timeout: DEFAULT_CLICK_TIMEOUT_MS });
+      } else {
+        // Scroll the window to the bottom to trigger infinite-scroll /
+        // lazy loading (IntersectionObserver, scroll-event handlers). Passed
+        // as a string so it type-checks in this DOM-less server project.
+        await page.evaluate('window.scrollTo(0, document.body.scrollHeight)');
+      }
+    } else {
+      await page
+        .locator(step.selector)
+        .first()
+        .click({ timeout: DEFAULT_CLICK_TIMEOUT_MS });
+    }
+  } catch (e: any) {
+    log.warn(
+      `clickSchedule step ${i} (${step.action} '${step.selector}') failed for ${url}: ${e?.message}`,
+    );
+  }
+}
+
+/**
+ * Drive the click schedule and capture the DOM at each state.
+ *
+ * Returns `steps.length + 1` full-page HTML strings: index 0 is the page before
+ * any click, index i is the page after click i and its settle delay. Both the
+ * pre-capture `waitForCss` wait and each click are best-effort (logged + skipped
+ * on failure) — a click-gated flow shouldn't 500 because a banner was already
+ * gone or a selector was momentarily absent. Scoping (filterCss) and the
+ * harvest/exclude decision are the caller's job, applied per block downstream.
+ */
+async function runClickSchedule(
+  page: Page,
+  url: string,
+  waitForCss: string | undefined,
+  steps: ClickStep[],
+  expandShadow: boolean,
+): Promise<string[]> {
+  if (waitForCss && waitForCss.trim() !== '') {
+    try {
+      await page.waitForSelector(waitForCss, { state: 'visible' });
+    } catch (e: any) {
+      log.warn(
+        `waitForCss '${waitForCss}' not visible before clicks for ${url}: ${e?.message}`,
+      );
+    }
+  }
+
+  // Steps run strictly in order, each on the state the previous one left, so
+  // they are chained rather than run in parallel.
+  const first = await serializeDom(page, expandShadow);
+  return steps.reduce(
+    async (soFar: Promise<string[]>, step, i) => {
+      const doms = await soFar;
+      await runStep(page, url, step, i);
+      await page.waitForTimeout(step.delayMs ?? DEFAULT_STEP_DELAY_MS);
+      return [...doms, await serializeDom(page, expandShadow)];
+    },
+    Promise.resolve([first]),
+  );
 }
 
 router.post(
@@ -158,126 +237,93 @@ router.post(
 
     try {
       await throttleHost(url);
-      const browser = await launchBrowser();
-      try {
-        const { page } = await createPage(browser);
-        try {
-          await page.goto(url, {
-            waitUntil: goWaitUntil,
-            ...(timeoutMs && timeoutMs > 0 ? { timeout: timeoutMs } : {}),
-          });
-        } catch (navErr: any) {
-          // Some pages never reach the requested wait state (e.g. continuous
-          // background requests prevent 'networkidle'). Return whatever has
-          // loaded rather than failing the whole request.
-          log.warn(
-            `goto wait '${goWaitUntil}' did not settle for ${url}: ${navErr?.message}`,
+      const result = await inSpan(
+        'browser.render',
+        {
+          'url.full': url,
+          'browser.wait_until': goWaitUntil,
+          'browser.wait_for_css': waitForCss || '',
+          'browser.filter_css': filterCss || '',
+          'browser.click_steps': steps.length,
+        },
+        async (span) => {
+          const browser = await inSpan('browser.launch', {}, () =>
+            launchBrowser(),
           );
-        }
+          let finish: (() => Promise<void>) | undefined;
+          try {
+            const { page } = await createPage(browser);
+            finish = observePage(page, span);
+            try {
+              await page.goto(url, {
+                waitUntil: goWaitUntil,
+                ...(timeoutMs && timeoutMs > 0 ? { timeout: timeoutMs } : {}),
+              });
+            } catch (navErr: any) {
+              // Some pages never reach the requested wait state (e.g. continuous
+              // background requests prevent 'networkidle'). Return whatever has
+              // loaded rather than failing the whole request.
+              log.warn(
+                `goto wait '${goWaitUntil}' did not settle for ${url}: ${navErr?.message}`,
+              );
+              span.addEvent('browser.goto_unsettled', {
+                'error.type': errorType(navErr),
+                'error.message': `${navErr?.message || ''}`.slice(0, 300),
+              });
+            }
 
-        // ── Click-schedule path: N clicks → N+1 full-DOM blocks ──────────────
-        if (steps.length > 0) {
-          const doms = await runClickSchedule(
-            page,
-            url,
-            waitForCss,
-            steps,
-            expandShadow,
-          );
-          return res.status(200).json({ doms });
-        }
+            // ── Click-schedule path: N clicks → N+1 full-DOM blocks ──────────
+            if (steps.length > 0) {
+              const doms = await runClickSchedule(
+                page,
+                url,
+                waitForCss,
+                steps,
+                expandShadow,
+              );
+              return { json: { doms } };
+            }
 
-        // ── Legacy single-block path (unchanged) ─────────────────────────────
-        if (waitForCss && waitForCss.trim() !== '') {
-          await page.waitForSelector(waitForCss, { state: 'visible' });
-        }
+            // ── Legacy single-block path ─────────────────────────────────────
+            if (waitForCss && waitForCss.trim() !== '') {
+              await inSpan(
+                'browser.wait_for_css',
+                { selector: waitForCss },
+                () => page.waitForSelector(waitForCss, { state: 'visible' }),
+              );
+            }
 
-        let htmlDom: string;
-        if (filterCss && filterCss.trim() !== '') {
-          htmlDom = await page
-            .locator(filterCss)
-            .evaluate((el) => el.innerHTML);
-        } else {
-          htmlDom = await serializeDom(page, expandShadow);
-        }
-
-        res.set('Content-Type', 'text/html');
-        return res.status(200).send(htmlDom);
-      } finally {
-        // Always tear the browser down — on the success returns above and on any
-        // throw (waitForSelector, serialize, filterCss evaluate, …). Otherwise a
-        // failed render orphans its Chromium process tree, which piles up until
-        // the pids cgroup cap is hit and every launch fails EAGAIN. See the tini
-        // note in the Dockerfile for the zombie-reaping half of the fix.
-        await browser.close().catch(() => {});
-      }
+            let htmlDom: string;
+            if (filterCss && filterCss.trim() !== '') {
+              htmlDom = await inSpan(
+                'browser.filter_css',
+                { selector: filterCss },
+                () => page.locator(filterCss).evaluate((el) => el.innerHTML),
+              );
+            } else {
+              htmlDom = await serializeDom(page, expandShadow);
+            }
+            span.setAttribute('browser.html_bytes', htmlDom.length);
+            return { html: htmlDom };
+          } finally {
+            await finish?.();
+            // Always tear the browser down — on success and on any throw
+            // (waitForSelector, serialize, filterCss evaluate, …). Otherwise a
+            // failed render orphans its Chromium process tree, which piles up
+            // until the pids cgroup cap is hit and every launch fails EAGAIN.
+            // See the tini note in the Dockerfile for the zombie-reaping half.
+            await browser.close().catch(() => {});
+          }
+        },
+      );
+      if ('json' in result) return res.status(200).json(result.json);
+      res.set('Content-Type', 'text/html');
+      return res.status(200).send(result.html);
     } catch (err: any) {
       log.error('Error generating HTML DOM from url', err);
       return next(err);
     }
   },
 );
-
-/**
- * Drive the click schedule and capture the DOM at each state.
- *
- * Returns `steps.length + 1` full-page HTML strings: index 0 is the page before
- * any click, index i is the page after click i and its settle delay. Both the
- * pre-capture `waitForCss` wait and each click are best-effort (logged + skipped
- * on failure) — a click-gated flow shouldn't 500 because a banner was already
- * gone or a selector was momentarily absent. Scoping (filterCss) and the
- * harvest/exclude decision are the caller's job, applied per block downstream.
- */
-async function runClickSchedule(
-  page: Page,
-  url: string,
-  waitForCss: string | undefined,
-  steps: ClickStep[],
-  expandShadow: boolean,
-): Promise<string[]> {
-  if (waitForCss && waitForCss.trim() !== '') {
-    try {
-      await page.waitForSelector(waitForCss, { state: 'visible' });
-    } catch (e: any) {
-      log.warn(
-        `waitForCss '${waitForCss}' not visible before clicks for ${url}: ${e?.message}`,
-      );
-    }
-  }
-
-  const doms: string[] = [await serializeDom(page, expandShadow)];
-  for (const [i, step] of steps.entries()) {
-    try {
-      if (step.action === 'scroll') {
-        if (step.selector) {
-          // Scroll a specific element into view (in-page scroll containers).
-          await page
-            .locator(step.selector)
-            .first()
-            .scrollIntoViewIfNeeded({ timeout: DEFAULT_CLICK_TIMEOUT_MS });
-        } else {
-          // Scroll the window to the bottom to trigger infinite-scroll /
-          // lazy loading (IntersectionObserver, scroll-event handlers). Passed
-          // as a string so it type-checks in this DOM-less server project.
-          await page.evaluate(
-            'window.scrollTo(0, document.body.scrollHeight)',
-          );
-        }
-      } else {
-        await page
-          .locator(step.selector)
-          .first()
-          .click({ timeout: DEFAULT_CLICK_TIMEOUT_MS });
-      }
-    } catch (e: any) {
-      log.warn(
-        `clickSchedule step ${i} (${step.action} '${step.selector}') failed for ${url}: ${e?.message}`,
-      );
-    }
-    await page.waitForTimeout(step.delayMs ?? DEFAULT_STEP_DELAY_MS);
-    doms.push(await serializeDom(page, expandShadow));
-  }
-  return doms;
-}
 
 export default router;

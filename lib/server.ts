@@ -1,11 +1,19 @@
 import express from 'express';
 import onDeath from 'death';
 import { config, logging } from '@hikari-systems/hs.utils';
+import {
+  initTelemetry,
+  serverSpanMiddleware,
+  shutdownTelemetry,
+} from './telemetry';
 import routes from './index';
 
 const log = logging('server');
 
+initTelemetry();
+
 const app = express();
+app.use(serverSpanMiddleware);
 app.use(routes);
 
 const port = parseInt(config.get('server:port') || '3000', 10);
@@ -17,4 +25,5 @@ const server = app.listen(port, async () => {
 
 onDeath(() => {
   server.close();
+  shutdownTelemetry();
 });
