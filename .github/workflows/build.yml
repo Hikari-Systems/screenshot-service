@@ -71,10 +71,8 @@ jobs:
             --provenance=false --sbom=false --push \
             -t registry:5000/${{ env.REPO_NAME }}:${{ github.sha }}-${{ matrix.platform }} .
 
-  # On the amd64 hosts: the registry is reached on a Docker-assigned host port via localhost, and
-  # skopeo may need sudo apt.
   merge-manifest:
-    runs-on: self-hosted-ubuntu26-amd64
+    runs-on: self-hosted-ubuntu26
     timeout-minutes: 10
     needs: build
     services:
