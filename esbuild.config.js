@@ -43,6 +43,9 @@ build({
     'vm',
     'worker_threads',
     'playwright-core',
+    // An optional dependency of together-ai (via hs.utils) for checking
+    // parquet uploads, loaded lazily and never on this service's paths.
+    'parquetjs',
   ],
   sourcemap: true,
   target: 'node16',

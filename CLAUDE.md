@@ -133,7 +133,10 @@ These are service config (not per-request): `screenshot:stealth`,
 `screenshot:blockResourceTypes` (default `image,font,media`),
 `screenshot:blockHosts` (comma list, suffix match; defaults in `lib/browser.ts`).
 `otel:enabled`, `otel:endpoint` (OTLP/HTTP base, e.g. `http://otel-collector:4318`),
-`otel:serviceName`, `otel:environment` — same keys as the Rust services. Set via
+`otel:serviceName`, `otel:environment`, `otel:metricsIntervalSecs` (60) … — same
+keys as the Rust services, read by hs.utils' `otel` module (its README has the
+full list). `config.json` sets `otel:level=info` (so `/healthcheck` is counted,
+not exported) and `otel:apiKeyRequired=false` (the collector holds the key). Set via
 `config.json`, the `/sandbox` overlay, or `__`-separated env vars
 (`screenshot__stealth=false`). See README for the full table.
 
@@ -144,7 +147,9 @@ These are service config (not per-request): `screenshot:stealth`,
 - `lib/route/screenshot.ts` — PNG endpoints.
 - `lib/browser.ts` — `launchBrowser` / `createPage` (stealth) / `throttleHost`.
 - `lib/index.ts` — route wiring.
-- `lib/telemetry.ts` — OTel tracing: server span per request (continues the
-  caller's `traceparent`), `browser.render` / `browser.screenshot` spans with
-  child steps, and what the browser saw (document status, request failures,
-  console errors, timings, bot challenge) as attributes and events.
+- `lib/telemetry.ts` — OTel via hs.utils `otel` (init, server span per request
+  continuing the caller's `traceparent`, process/container/runtime metrics),
+  plus `browser.render` / `browser.screenshot` spans with child steps, and what
+  the browser saw (document status, request failures, console errors, timings,
+  bot challenge, the container's `container.memory.usage` at render end) as
+  attributes and events.

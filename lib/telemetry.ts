@@ -1,121 +1,42 @@
-import {
-  Attributes,
-  Span,
-  SpanKind,
-  SpanStatusCode,
-  context,
-  propagation,
-  trace,
-} from '@opentelemetry/api';
-import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
-import { W3CTraceContextPropagator } from '@opentelemetry/core';
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
-import { resourceFromAttributes } from '@opentelemetry/resources';
-import { BatchSpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace';
-import { config, logging } from '@hikari-systems/hs.utils';
-import { NextFunction, Request, Response } from 'express';
+import { Attributes, Span, SpanStatusCode, Tracer } from '@opentelemetry/api';
+import { config, otel } from '@hikari-systems/hs.utils';
 import type { Page } from 'playwright';
 
 // ---------------------------------------------------------------------------
-// OpenTelemetry tracing, configured with the same keys the Rust services read
-// (otel:enabled, otel:endpoint, otel:serviceName, otel:environment), so a
-// compose block wires this service up the same way: otel__endpoint points at
-// the node's collector (OTLP/HTTP, e.g. http://otel-collector:4318).
+// OpenTelemetry through hs.utils' otel module: the same config keys, span and
+// metric names as the Rust services (otel:enabled, otel:endpoint,
+// otel:serviceName, otel:environment, …), so a compose block wires this
+// service up the same way: otel__endpoint points at the node's collector
+// (OTLP/HTTP, e.g. http://otel-collector:4318). It also exports the process,
+// container (cgroup memory, CPU, pressure, OOM kills) and Node runtime
+// metrics.
 //
 // Instrumented by hand rather than with auto-instrumentation: the service is
 // bundled by esbuild, so require-hook patching can't reach express, and the
 // interesting work happens in Chromium, which no Node instrumentation sees.
+// The render spans below are made with the module's tracer, so they share the
+// server spans' instrumentation scope.
 // ---------------------------------------------------------------------------
 
-const { configBoolean, configString } = config;
-const log = logging('telemetry');
+const { configString } = config;
 
-const TRACER = 'screenshot-service';
-let provider: TracerProvider | undefined;
+export const tracer = (): Tracer => otel.tracer();
 
-export const tracer = () => trace.getTracer(TRACER);
-
-export const initTelemetry = (): void => {
-  if (!configBoolean('otel:enabled', false)) {
-    log.info('otel disabled (otel:enabled is not true)');
-    return;
-  }
-  const endpoint = configString(
-    'otel:endpoint',
-    'http://localhost:4318',
-  ).replace(/\/+$/, '');
-  const serviceName = configString('otel:serviceName', 'screenshot-service');
-  const environment = configString('otel:environment', '');
-
-  provider = new TracerProvider({
-    resource: resourceFromAttributes({
-      'service.name': serviceName,
-      ...(environment ? { 'deployment.environment': environment } : {}),
-    }),
-    spanProcessors: [
-      new BatchSpanProcessor({
-        exporter: new OTLPTraceExporter({ url: `${endpoint}/v1/traces` }),
-      }),
-    ],
+export const initTelemetry = (): boolean =>
+  otel.init({
+    config: {
+      serviceName: configString('otel:serviceName', 'screenshot-service'),
+    },
   });
-  trace.setGlobalTracerProvider(provider);
-  context.setGlobalContextManager(
-    new AsyncLocalStorageContextManager().enable(),
-  );
-  propagation.setGlobalPropagator(new W3CTraceContextPropagator());
-  log.info(`otel enabled: ${serviceName} -> ${endpoint}`);
-};
 
-export const shutdownTelemetry = async (): Promise<void> => {
-  await provider?.shutdown().catch(() => {});
-};
-
-// Paths that are polled by the runtime, not called by anyone: not traced.
-const QUIET_PATHS = new Set(['/healthcheck']);
+export const shutdownTelemetry = (): Promise<void> => otel.shutdown();
 
 /**
  * Server span per request, continuing the caller's trace from its
- * traceparent header (rss-converter sends one), named by route once routing
- * has resolved it.
+ * traceparent header, named by route template; /healthcheck is counted in
+ * the request metrics but not exported at otel:level=info.
  */
-export const serverSpanMiddleware = (
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): void => {
-  if (QUIET_PATHS.has(req.path)) {
-    next();
-    return;
-  }
-  const parent = propagation.extract(context.active(), req.headers);
-  const span = tracer().startSpan(
-    `${req.method} ${req.path}`,
-    {
-      kind: SpanKind.SERVER,
-      attributes: {
-        'http.request.method': req.method,
-        'url.path': req.path,
-      },
-    },
-    parent,
-  );
-  res.on('finish', () => {
-    // On the error path express has already reset baseUrl by the time the
-    // response finishes; the routes have no path params, so fall back to the
-    // request path, which then is the route.
-    const route = req.route?.path
-      ? `${req.baseUrl ?? req.originalUrl.split('?')[0].replace(/\/[^/]*$/, '')}${req.route.path}`
-      : undefined;
-    if (route) {
-      span.updateName(`${req.method} ${route}`);
-      span.setAttribute('http.route', route);
-    }
-    span.setAttribute('http.response.status_code', res.statusCode);
-    if (res.statusCode >= 500) span.setStatus({ code: SpanStatusCode.ERROR });
-    span.end();
-  });
-  context.with(trace.setSpan(parent, span), next);
-};
+export const serverSpanMiddleware = otel.traceMiddleware();
 
 /** Coarse failure class, so failed renders can be grouped in queries. */
 export const errorType = (err: any): string => {
@@ -217,6 +138,12 @@ export const observePage = (page: Page, span: Span) => {
 
   // Call once the render is done (success or failure): timings and totals.
   return async () => {
+    // The container's memory charge (cgroup memory.current, bytes) at the end
+    // of the render, Chromium still running: what this render took the
+    // container to. Absent where there is no cgroup v2.
+    const memory = otel.readContainerMemoryUsage();
+    if (memory !== undefined)
+      span.setAttribute('container.memory.usage', memory);
     span.setAttribute('browser.requests', requests);
     span.setAttribute('browser.requests_failed', failed);
     span.setAttribute('browser.requests_blocked', blocked);

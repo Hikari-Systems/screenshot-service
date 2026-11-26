@@ -1,6 +1,6 @@
 import express from 'express';
 import onDeath from 'death';
-import { config, logging } from '@hikari-systems/hs.utils';
+import { config, logging, otel } from '@hikari-systems/hs.utils';
 import {
   initTelemetry,
   serverSpanMiddleware,
@@ -15,6 +15,8 @@ initTelemetry();
 const app = express();
 app.use(serverSpanMiddleware);
 app.use(routes);
+// Records a failed request's error on its server span, then passes it on.
+app.use(otel.traceErrorMiddleware());
 
 const port = parseInt(config.get('server:port') || '3000', 10);
 const server = app.listen(port, async () => {
