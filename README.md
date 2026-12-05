@@ -157,7 +157,24 @@ as the path separator (e.g. `screenshot__stealth=false`).
 | `screenshot:blockResources` | `true` | Block heavy resources and trackers (DOM renders: types + hosts; PNG renders: hosts only). |
 | `screenshot:blockResourceTypes` | `"image,font,media"` | Playwright resource types blocked on DOM renders. |
 | `screenshot:blockHosts` | analytics and ad hosts (see `lib/browser.ts`) | Comma list; a host or any subdomain of it is blocked. |
+| `screenshot:maxConcurrentRenders` | `4` | Renders running at once on the shared browser; more queue (FIFO), none are rejected. |
+| `screenshot:browserMaxRenders` | `200` | Renders on one browser before it is recycled (`0` = no limit). |
+| `screenshot:browserMaxAgeMs` | `1800000` | Age (ms) after which the browser is recycled (`0` = no limit). |
 | `healthcheck:tmpMaxUsedPercent` | `90` | `/healthcheck` returns 503 once the temp dir (the `/tmp` tmpfs) is this % full, so the runtime can restart the container. `0` disables. Env: `healthcheck__tmpMaxUsedPercent`. |
+
+### One shared browser
+
+Chromium is launched once (lazily, on the first render) and shared: every
+request gets its own `BrowserContext` (cookies, storage, UA/locale, blocking
+rules), which is closed when the request ends, success or failure. The browser
+is replaced if it crashes or disconnects, and recycled after
+`screenshot:browserMaxRenders` renders or `screenshot:browserMaxAgeMs`: new
+requests go to a fresh browser and the old one is closed once its in-flight
+renders finish. On SIGTERM the server closes it. Render spans carry
+`browser.reused`, `browser.renders_on_browser` and `browser.queue_ms`; a
+`browser.launch` span appears only when a launch actually happens. All three
+endpoints use the same browser (`/api/screenshot/html` with a plain,
+non-stealth context).
 
 ### Stealth vs headless shell
 

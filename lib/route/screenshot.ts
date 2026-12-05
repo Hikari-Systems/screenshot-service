@@ -6,8 +6,7 @@ import {
   config,
 } from '@hikari-systems/hs.utils';
 import express from 'express';
-import { chromium } from 'playwright';
-import { createPage, launchBrowser, throttleHost } from '../browser';
+import { throttleHost, withBrowser, withPage } from '../browser';
 import { inSpan, observePage } from '../telemetry';
 
 const { configString, configBoolean } = config;
@@ -33,33 +32,26 @@ router.post(
     }
 
     try {
-      const browser = await chromium.launch({
-        headless: true,
-        args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-gpu',
-          '--no-zygote',
-          '--single-process',
-        ],
-      });
-      try {
-        const page = await browser.newPage({
+      // The shared browser, with a plain context (no stealth UA/init script:
+      // the HTML is ours, not a site's), closed whatever happens.
+      const screenshotBuffer = await withBrowser(undefined, async (browser) => {
+        const context = await browser.newContext({
           viewport: { width: Number(width), height: Number(height) },
         });
-        await page.setContent(html, { waitUntil: 'networkidle' });
-        const screenshotBuffer = await page.screenshot({
-          type: 'png',
-          omitBackground: (transparent || 'true') === 'true',
-        });
+        try {
+          const page = await context.newPage();
+          await page.setContent(html, { waitUntil: 'networkidle' });
+          return await page.screenshot({
+            type: 'png',
+            omitBackground: (transparent || 'true') === 'true',
+          });
+        } finally {
+          await context.close().catch(() => {});
+        }
+      });
 
-        res.set('Content-Type', 'image/png');
-        return res.status(200).send(screenshotBuffer);
-      } finally {
-        // Always close so the Chromium process tree can't leak on the error path.
-        await browser.close().catch(() => {});
-      }
+      res.set('Content-Type', 'image/png');
+      return res.status(200).send(screenshotBuffer);
     } catch (err: any) {
       log.error('Error generating screenshot from html', err);
       return next(err);
@@ -86,29 +78,27 @@ router.post(
       const screenshotBuffer = await inSpan(
         'browser.screenshot',
         { 'url.full': url, 'browser.viewport': `${width}x${height}` },
-        async (span) => {
-          const browser = await inSpan('browser.launch', {}, () =>
-            launchBrowser(),
-          );
-          let finish: (() => Promise<void>) | undefined;
-          try {
-            const { page } = await createPage(browser, {
+        async (span) =>
+          withPage(
+            span,
+            {
               viewport: { width: Number(width), height: Number(height) },
               // A PNG needs its images and fonts; only trackers go.
               block: 'trackers',
-            });
-            finish = observePage(page, span);
-            await page.goto(url, { waitUntil: 'networkidle' });
-            return await page.screenshot({
-              type: 'png',
-              omitBackground: (transparent || 'true') === 'true',
-            });
-          } finally {
-            await finish?.();
-            // Always close so the Chromium process tree can't leak on the error path.
-            await browser.close().catch(() => {});
-          }
-        },
+            },
+            async (page) => {
+              const finish = observePage(page, span);
+              try {
+                await page.goto(url, { waitUntil: 'networkidle' });
+                return await page.screenshot({
+                  type: 'png',
+                  omitBackground: (transparent || 'true') === 'true',
+                });
+              } finally {
+                await finish();
+              }
+            },
+          ),
       );
 
       res.set('Content-Type', 'image/png');

@@ -130,6 +130,10 @@ honours the `server:postLimit` body cap (default `10mb`).
   as `browser.requests_blocked`.
 - **Per-host throttle** (`screenshot:minHostIntervalMs`, default 1500ms) serialises
   requests to the same host — expect added latency on bursts.
+- **Shared browser, queued renders**: one long-lived Chromium serves every
+  render (a fresh context each), at most `screenshot:maxConcurrentRenders`
+  (default 4) at once — more requests queue (span attribute `browser.queue_ms`)
+  rather than fail. A burst therefore adds latency, not errors.
 - **Stealth launch** uses full Chromium and may fail to launch in constrained
   sandboxes; see the README's "Stealth vs headless shell".
 
@@ -161,7 +165,10 @@ These are service config (not per-request): `screenshot:stealth`,
 `screenshot:blockResourceTypes` (default `image,font,media`),
 `screenshot:blockHosts` (comma list, suffix match; defaults in `lib/browser.ts`),
 `screenshot:waitForCssTimeoutMs` (default 10000; per request `waitForCssTimeoutMs`),
-`screenshot:challengeWaitMs` (default 0).
+`screenshot:challengeWaitMs` (default 0),
+`screenshot:maxConcurrentRenders` (default 4; renders past it queue),
+`screenshot:browserMaxRenders` (default 200) and `screenshot:browserMaxAgeMs`
+(default 1800000) — the shared browser is recycled after either (0 = no limit).
 `otel:enabled`, `otel:endpoint` (OTLP/HTTP base, e.g. `http://otel-collector:4318`),
 `otel:serviceName`, `otel:environment`, `otel:metricsIntervalSecs` (60) … — same
 keys as the Rust services, read by hs.utils' `otel` module (its README has the
@@ -177,7 +184,12 @@ not exported) and `otel:apiKeyRequired=false` (the collector holds the key). Set
   (challenge / http_error), `RenderOutcomeError`, `errorType`.
 - `lib/clickSchedule.ts` — `normalizeClickSchedule` (coerces/validates steps).
 - `lib/route/screenshot.ts` — PNG endpoints.
-- `lib/browser.ts` — `launchBrowser` / `createPage` (stealth) / `throttleHost`.
+- `lib/browser.ts` — `launchBrowser` / `createPage` (stealth) / `throttleHost`,
+  and the shared pool: `browserPool`, `withBrowser` / `withPage` (lease + fresh
+  context, always closed), `closeBrowserPool` (SIGTERM, from `lib/server.ts`).
+- `lib/browserPool.ts` — `BrowserPool` (lazy single launch, relaunch on
+  disconnect, recycle + drain after N renders / M ms, concurrency `semaphore`);
+  launcher injected, unit tested with a fake in `__tests__/browserPool.ts`.
 - `lib/index.ts` — route wiring.
 - `lib/telemetry.ts` — OTel via hs.utils `otel` (init, server span per request
   continuing the caller's `traceparent`, process/container/runtime metrics),

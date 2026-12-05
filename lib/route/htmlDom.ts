@@ -7,7 +7,7 @@ import {
 } from '@hikari-systems/hs.utils';
 import express from 'express';
 import { Page } from 'playwright';
-import { createPage, launchBrowser, throttleHost } from '../browser';
+import { throttleHost, withPage } from '../browser';
 import { errorType, inSpan, observePage } from '../telemetry';
 import {
   RenderOutcomeError,
@@ -308,127 +308,119 @@ router.post(
           'browser.block': block,
           'browser.selector_timeout_ms': selectorTimeoutMs,
         },
-        async (span) => {
-          const browser = await inSpan('browser.launch', {}, () =>
-            launchBrowser(),
-          );
-          let finish: (() => Promise<void>) | undefined;
-          try {
-            const { page } = await createPage(browser, { block });
-            finish = observePage(page, span);
-            // The main document's latest status (a challenge that clears
-            // navigates again, so the last one wins).
-            let docStatus: number | undefined;
-            page.on('response', (r) => {
-              if (
-                r.request().isNavigationRequest() &&
-                r.frame() === page.mainFrame()
-              )
-                docStatus = r.status();
-            });
+        async (span) =>
+          // A fresh context on the shared browser, closed by withPage on
+          // every path (lib/browser.ts).
+          withPage(span, { block }, async (page) => {
+            const finish = observePage(page, span);
             try {
-              await page.goto(url, {
-                waitUntil: goWaitUntil,
-                ...(timeoutMs && timeoutMs > 0 ? { timeout: timeoutMs } : {}),
+              // The main document's latest status (a challenge that clears
+              // navigates again, so the last one wins).
+              let docStatus: number | undefined;
+              page.on('response', (r) => {
+                if (
+                  r.request().isNavigationRequest() &&
+                  r.frame() === page.mainFrame()
+                )
+                  docStatus = r.status();
               });
-            } catch (navErr: any) {
-              // Some pages never reach the requested wait state (e.g. continuous
-              // background requests prevent 'networkidle'). Return whatever has
-              // loaded rather than failing the whole request.
-              log.warn(
-                `goto wait '${goWaitUntil}' did not settle for ${url}: ${navErr?.message}`,
-              );
-              span.addEvent('browser.goto_unsettled', {
-                'error.type': errorType(navErr),
-                'error.message': `${navErr?.message || ''}`.slice(0, 300),
-              });
-            }
-
-            // A challenge or error page will never show the selector: don't
-            // wait for it. Only checked when a selector was asked for; a
-            // plain render still returns the block page with a 200.
-            const blocked =
-              hasWaitForCss || (hasFilterCss && steps.length === 0)
-                ? await blockedPage(page, () => docStatus)
-                : undefined;
-
-            // ── Click-schedule path: N clicks → N+1 full-DOM blocks ──────────
-            if (steps.length > 0) {
-              if (blocked) {
-                // Tolerant path: skip the pre-click wait, still capture.
-                span.setAttribute('browser.outcome', blocked.outcome);
-                log.warn(`${blocked.message} for ${url}; not waiting`);
+              try {
+                await page.goto(url, {
+                  waitUntil: goWaitUntil,
+                  ...(timeoutMs && timeoutMs > 0 ? { timeout: timeoutMs } : {}),
+                });
+              } catch (navErr: any) {
+                // Some pages never reach the requested wait state (e.g. continuous
+                // background requests prevent 'networkidle'). Return whatever has
+                // loaded rather than failing the whole request.
+                log.warn(
+                  `goto wait '${goWaitUntil}' did not settle for ${url}: ${navErr?.message}`,
+                );
+                span.addEvent('browser.goto_unsettled', {
+                  'error.type': errorType(navErr),
+                  'error.message': `${navErr?.message || ''}`.slice(0, 300),
+                });
               }
-              const doms = await runClickSchedule(
-                page,
-                url,
-                blocked ? undefined : waitForCss,
-                selectorTimeoutMs,
-                steps,
-                expandShadow,
-              );
-              return { json: { doms } };
-            }
 
-            // ── Legacy single-block path ─────────────────────────────────────
-            if (blocked) throw blocked;
-            // Both selector waits are bounded by selectorTimeoutMs, not
-            // Playwright's 30s default; a miss is a selector_timeout.
-            if (hasWaitForCss) {
-              await inSpan(
-                'browser.wait_for_css',
-                { selector: waitForCss },
-                () =>
-                  withSelectorTimeout(
-                    'waitForCss',
-                    waitForCss,
-                    selectorTimeoutMs,
-                    () =>
-                      page.waitForSelector(waitForCss, {
-                        state: 'visible',
-                        timeout: selectorTimeoutMs,
-                      }),
-                  ),
-              );
-            }
+              // A challenge or error page will never show the selector: don't
+              // wait for it. Only checked when a selector was asked for; a
+              // plain render still returns the block page with a 200.
+              const blocked =
+                hasWaitForCss || (hasFilterCss && steps.length === 0)
+                  ? await blockedPage(page, () => docStatus)
+                  : undefined;
 
-            let htmlDom: string;
-            if (hasFilterCss) {
-              htmlDom = await inSpan(
-                'browser.filter_css',
-                { selector: filterCss },
-                () =>
-                  withSelectorTimeout(
-                    'filterCss',
-                    filterCss,
-                    selectorTimeoutMs,
-                    () =>
-                      page
-                        .locator(filterCss)
-                        .evaluate((el) => el.innerHTML, undefined, {
+              // ── Click-schedule path: N clicks → N+1 full-DOM blocks ──────────
+              if (steps.length > 0) {
+                if (blocked) {
+                  // Tolerant path: skip the pre-click wait, still capture.
+                  span.setAttribute('browser.outcome', blocked.outcome);
+                  log.warn(`${blocked.message} for ${url}; not waiting`);
+                }
+                const doms = await runClickSchedule(
+                  page,
+                  url,
+                  blocked ? undefined : waitForCss,
+                  selectorTimeoutMs,
+                  steps,
+                  expandShadow,
+                );
+                return { json: { doms } };
+              }
+
+              // ── Legacy single-block path ─────────────────────────────────────
+              if (blocked) throw blocked;
+              // Both selector waits are bounded by selectorTimeoutMs, not
+              // Playwright's 30s default; a miss is a selector_timeout.
+              if (hasWaitForCss) {
+                await inSpan(
+                  'browser.wait_for_css',
+                  { selector: waitForCss },
+                  () =>
+                    withSelectorTimeout(
+                      'waitForCss',
+                      waitForCss,
+                      selectorTimeoutMs,
+                      () =>
+                        page.waitForSelector(waitForCss, {
+                          state: 'visible',
                           timeout: selectorTimeoutMs,
                         }),
-                  ),
-              );
-            } else {
-              htmlDom = await serializeDom(page, expandShadow);
+                    ),
+                );
+              }
+
+              let htmlDom: string;
+              if (hasFilterCss) {
+                htmlDom = await inSpan(
+                  'browser.filter_css',
+                  { selector: filterCss },
+                  () =>
+                    withSelectorTimeout(
+                      'filterCss',
+                      filterCss,
+                      selectorTimeoutMs,
+                      () =>
+                        page
+                          .locator(filterCss)
+                          .evaluate((el) => el.innerHTML, undefined, {
+                            timeout: selectorTimeoutMs,
+                          }),
+                    ),
+                );
+              } else {
+                htmlDom = await serializeDom(page, expandShadow);
+              }
+              span.setAttribute('browser.html_bytes', htmlDom.length);
+              return { html: htmlDom };
+            } catch (e) {
+              if (e instanceof RenderOutcomeError)
+                span.setAttribute('browser.outcome', e.outcome);
+              throw e;
+            } finally {
+              await finish();
             }
-            span.setAttribute('browser.html_bytes', htmlDom.length);
-            return { html: htmlDom };
-          } catch (e) {
-            if (e instanceof RenderOutcomeError)
-              span.setAttribute('browser.outcome', e.outcome);
-            throw e;
-          } finally {
-            await finish?.();
-            // Always tear the browser down — on success and on any throw
-            // (waitForSelector, serialize, filterCss evaluate, …). Otherwise a
-            // failed render orphans its Chromium process tree, which piles up
-            // until the pids cgroup cap is hit and every launch fails EAGAIN.
-            // See the tini note in the Dockerfile for the zombie-reaping half.
-            await browser.close().catch(() => {});
-          }
-        },
+          }),
       );
       if ('json' in result) return res.status(200).json(result.json);
       res.set('Content-Type', 'text/html');

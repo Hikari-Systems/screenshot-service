@@ -8,6 +8,7 @@ import {
 } from './telemetry';
 import routes from './index';
 import { RenderOutcomeError } from './renderOutcome';
+import { closeBrowserPool } from './browser';
 
 const log = logging('server');
 
@@ -43,7 +44,12 @@ const server = app.listen(port, async () => {
   );
 });
 
-onDeath(() => {
+onDeath(async () => {
   server.close();
-  shutdownTelemetry();
+  // The shared Chromium: closing it removes its scratch dir, and its process
+  // tree must go for the event loop to drain.
+  await closeBrowserPool().catch((e) =>
+    log.warn(`closing the shared browser failed: ${e}`),
+  );
+  await shutdownTelemetry();
 });

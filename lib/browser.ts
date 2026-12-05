@@ -10,6 +10,9 @@ import {
   Page,
   chromium,
 } from 'playwright';
+import type { Span } from '@opentelemetry/api';
+import { BrowserPool, Lease } from './browserPool';
+import { inSpan } from './telemetry';
 
 const { configBoolean, configString, configInteger } = config;
 const log = logging('browser');
@@ -120,9 +123,10 @@ export const launchBrowser = async (
 
   // Chromium leaves an org.chromium.Chromium.* singleton dir in TMPDIR and a
   // profile under $XDG_CONFIG_HOME on every launch, and doesn't remove them on
-  // close. One launch per request fills the container's small /tmp tmpfs within
-  // a day or so, after which every launch dies with ENOSPC. Give each launch its
-  // own scratch dir and delete it when the browser goes away, on every path.
+  // close. Launching per request used to fill the container's small /tmp tmpfs
+  // within a day; the pool now recycles browsers far less often, but each
+  // launch still gets its own scratch dir, deleted when the browser goes away
+  // (closed, recycled or crashed), on every path.
   const scratch = await mkdtemp(join(tmpdir(), 'chromium-run-'));
   opts.env = {
     ...process.env,
@@ -243,26 +247,101 @@ export const createPage = async (
   browser: Browser,
   { viewport, block = 'none' }: PageOptions = {},
 ): Promise<{ context: BrowserContext; page: Page }> => {
-  if (!stealthEnabled()) {
-    const context = await browser.newContext(viewport ? { viewport } : {});
+  const stealth = stealthEnabled();
+  const locale = configString('screenshot:locale', 'en-US');
+  const context = await browser.newContext(
+    stealth
+      ? {
+          userAgent: userAgentFor(browser),
+          locale,
+          timezoneId: configString('screenshot:timezone', 'America/New_York'),
+          ...(viewport ? { viewport } : {}),
+          extraHTTPHeaders: { 'Accept-Language': `${locale},en;q=0.9` },
+        }
+      : { ...(viewport ? { viewport } : {}) },
+  );
+  try {
+    if (stealth) await context.addInitScript(STEALTH_INIT);
     await installBlocking(context, block);
     const page = await context.newPage();
     return { context, page };
+  } catch (e) {
+    // The browser is shared: a half-made context must not outlive the request.
+    await context.close().catch(() => {});
+    throw e;
   }
-
-  const locale = configString('screenshot:locale', 'en-US');
-  const context = await browser.newContext({
-    userAgent: userAgentFor(browser),
-    locale,
-    timezoneId: configString('screenshot:timezone', 'America/New_York'),
-    ...(viewport ? { viewport } : {}),
-    extraHTTPHeaders: { 'Accept-Language': `${locale},en;q=0.9` },
-  });
-  await context.addInitScript(STEALTH_INIT);
-  await installBlocking(context, block);
-  const page = await context.newPage();
-  return { context, page };
 };
+
+// ---------------------------------------------------------------------------
+// The shared browser (lib/browserPool.ts). Every render leases it and gets its
+// own BrowserContext, closed in `finally` whatever happens; the browser itself
+// is only closed by the pool (recycle, crash, shutdown). That keeps the
+// orphaned-Chromium / pids-cgroup guarantee the per-request launch had: a
+// failed render leaks no context, a crashed browser is closed and replaced.
+// ---------------------------------------------------------------------------
+
+let pool: BrowserPool<Browser> | undefined;
+
+export const browserPool = (): BrowserPool<Browser> => {
+  if (!pool) {
+    pool = new BrowserPool<Browser>({
+      // Only an actual launch gets a browser.launch span.
+      launch: () =>
+        inSpan('browser.launch', {}, async () => {
+          const browser = await launchBrowser();
+          log.info(`launched shared browser ${browser.version()}`);
+          return browser;
+        }),
+      maxRenders: configInteger('screenshot:browserMaxRenders', 200),
+      maxAgeMs: configInteger('screenshot:browserMaxAgeMs', 30 * 60 * 1000),
+      maxConcurrent: configInteger('screenshot:maxConcurrentRenders', 4),
+      onError: (message, err) => log.warn(`${message}: ${err}`),
+    });
+  }
+  return pool;
+};
+
+/** Close the shared browser(s), e.g. on SIGTERM. */
+export const closeBrowserPool = async (): Promise<void> => {
+  await pool?.close();
+};
+
+/**
+ * Lease the shared browser for one render, recording on `span` whether it was
+ * reused, its render count and the time queued for a slot. The lease is
+ * always released; `fn` must close any context it makes.
+ */
+export const withBrowser = async <T>(
+  span: Span | undefined,
+  fn: (browser: Browser) => Promise<T>,
+): Promise<T> => {
+  const lease: Lease<Browser> = await browserPool().acquire();
+  span?.setAttributes({
+    'browser.reused': lease.reused,
+    'browser.renders_on_browser': lease.rendersOnBrowser,
+    'browser.queue_ms': lease.queuedMs,
+  });
+  try {
+    return await fn(lease.browser);
+  } finally {
+    await lease.release();
+  }
+};
+
+/** withBrowser + a fresh context/page from createPage, closed afterwards. */
+export const withPage = async <T>(
+  span: Span | undefined,
+  options: PageOptions,
+  fn: (page: Page) => Promise<T>,
+): Promise<T> =>
+  withBrowser(span, async (browser) => {
+    const { context, page } = await createPage(browser, options);
+    try {
+      return await fn(page);
+    } finally {
+      await context.close().catch(() => {});
+    }
+  });
 
 // ---------------------------------------------------------------------------
 // Per-host politeness throttle. Keeps a minimum gap between requests to the
