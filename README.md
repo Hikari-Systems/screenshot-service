@@ -42,17 +42,25 @@ Navigates to `url`, optionally waits / clicks, and returns the rendered HTML.
 | `blockResources` | boolean | `true` | Don't load images, fonts, media or tracker hosts (`screenshot:blockHosts`). `false` loads everything, for a page whose content only shows once an image loads. |
 | `timeoutMs` | number | Playwright default (30000) | Timeout for `page.goto` only. **On timeout the request does not fail** — it logs a warning and returns whatever has loaded so far. |
 | `waitForCss` | string | — | After navigation, wait for this selector to become **visible** before capturing. See the timeout note below. |
+| `waitForCssTimeoutMs` | number | `screenshot:waitForCssTimeoutMs`, else `10000` | Bound on the `waitForCss` wait and on the `filterCss` lookup. |
 | `filterCss` | string | — | Return only this element's `innerHTML` instead of the whole page. **Single-block path only** (see below). |
 | `clickSchedule` | array of `{ selector, delayMs }` | — | Perform a sequence of clicks and return **one DOM block per state**. Switches the response to JSON. |
 
 ### Two response shapes
 
 **1. Without `clickSchedule` (single-block, legacy):** returns `text/html`.
-- If `waitForCss` is set, the service waits for it with Playwright's **strict
-  30s timeout**; if it never appears the request **500s**.
+- If `waitForCss` or `filterCss` is set and the page is a bot challenge
+  (title "Just a moment…" etc.) or its main document came back >= 400, the
+  service doesn't wait: it answers **502** with a plain-text reason
+  (`blocked by challenge page (403 'Just a moment...')`, `upstream HTTP 429`).
+- If `waitForCss` is set, the service waits for it for `waitForCssTimeoutMs`
+  (**10s** by default); if it never appears the request **500s** with the
+  plain-text body `waitForCss '<sel>' not visible after 10000ms`. The render
+  span's `browser.outcome` / `error.type` is `selector_timeout` (or
+  `challenge` / `http_error` above).
 - If `filterCss` is set, the response is that element's `innerHTML`. This uses a
   **strict locator** — if `filterCss` matches **zero or more than one** element
-  the request **500s**. Use a selector that resolves to exactly one node.
+  the request **500s** (zero: after the same `waitForCssTimeoutMs` bound). Use a selector that resolves to exactly one node.
 - Otherwise the response is the full `page.content()`.
 
 **2. With a non-empty `clickSchedule` (multi-block):** returns
@@ -143,6 +151,8 @@ as the path separator (e.g. `screenshot__stealth=false`).
 | `screenshot:locale` | `"en-US"` | Stealth context locale + `Accept-Language`. |
 | `screenshot:timezone` | `"America/New_York"` | Stealth context timezone. |
 | `screenshot:minHostIntervalMs` | `1500` | Per-host politeness throttle (min gap between requests to the same host). |
+| `screenshot:waitForCssTimeoutMs` | `10000` | Default bound (ms) on the `waitForCss` wait and `filterCss` lookup; a request's `waitForCssTimeoutMs` overrides it. |
+| `screenshot:challengeWaitMs` | `0` | When a selector was asked for and the page is a bot challenge, give it this long (ms) to clear itself before failing with `challenge`. `0` fails at once. |
 | `screenshot:waitUntil` | `"networkidle"` | `waitUntil` for DOM renders whose request doesn't set one. |
 | `screenshot:blockResources` | `true` | Block heavy resources and trackers (DOM renders: types + hosts; PNG renders: hosts only). |
 | `screenshot:blockResourceTypes` | `"image,font,media"` | Playwright resource types blocked on DOM renders. |

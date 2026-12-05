@@ -7,6 +7,7 @@ import {
   shutdownTelemetry,
 } from './telemetry';
 import routes from './index';
+import { RenderOutcomeError } from './renderOutcome';
 
 const log = logging('server');
 
@@ -17,6 +18,23 @@ app.use(serverSpanMiddleware);
 app.use(routes);
 // Records a failed request's error on its server span, then passes it on.
 app.use(otel.traceErrorMiddleware());
+// A render that failed for a recognisable reason (challenge page, upstream
+// HTTP error, selector timeout) answers with a short plain-text reason that
+// callers can pass on; anything else goes to express's default handler.
+app.use(
+  (
+    err: unknown,
+    _req: express.Request,
+    res: express.Response,
+    next: express.NextFunction,
+  ) => {
+    if (err instanceof RenderOutcomeError && !res.headersSent) {
+      res.status(err.status).type('text/plain').send(err.message);
+      return;
+    }
+    next(err);
+  },
+);
 
 const port = parseInt(config.get('server:port') || '3000', 10);
 const server = app.listen(port, async () => {

@@ -1,6 +1,7 @@
 import { Attributes, Span, SpanStatusCode, Tracer } from '@opentelemetry/api';
 import { config, otel } from '@hikari-systems/hs.utils';
 import type { Page } from 'playwright';
+import { errorType, isChallengeTitle } from './renderOutcome';
 
 // ---------------------------------------------------------------------------
 // OpenTelemetry through hs.utils' otel module: the same config keys, span and
@@ -37,19 +38,6 @@ export const shutdownTelemetry = (): Promise<void> => otel.shutdown();
  * the request metrics but not exported at otel:level=info.
  */
 export const serverSpanMiddleware = otel.traceMiddleware();
-
-/** Coarse failure class, so failed renders can be grouped in queries. */
-export const errorType = (err: any): string => {
-  const msg = `${err?.message || ''}`;
-  if (/ENOSPC|No space left/i.test(msg)) return 'no_space';
-  if (/strict mode violation/i.test(msg)) return 'selector_multiple';
-  if (err?.name === 'TimeoutError' || /Timeout \d+ms exceeded/i.test(msg))
-    return 'timeout';
-  if (/Failed to launch|browserType\.launch|spawn .* EAGAIN/i.test(msg))
-    return 'launch';
-  if (/net::ERR_/i.test(msg)) return 'navigation';
-  return err?.name || 'error';
-};
 
 const failSpan = (span: Span, err: any) => {
   span.recordException(err);
@@ -162,16 +150,11 @@ export const observePage = (page: Page, span: Span) => {
       }
       const title = await page.title();
       span.setAttribute('browser.title', title.slice(0, 200));
-      if (
-        /just a moment|attention required|access denied|are you a robot|captcha/i.test(
-          title,
-        )
-      )
-        span.setAttribute('browser.challenge', true);
+      if (isChallengeTitle(title)) span.setAttribute('browser.challenge', true);
     } catch {
       // Page gone or mid-navigation: totals above are still recorded.
     }
   };
 };
 
-export { failSpan };
+export { errorType, failSpan };

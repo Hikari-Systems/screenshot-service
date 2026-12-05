@@ -3,6 +3,7 @@
   "rootDir": ".",
   "compilerOptions": {
     "strict": true,
+    "isolatedModules": true,
     "outDir": "./es5",
     "module": "Node16",
     "moduleResolution": "Node16"

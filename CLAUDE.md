@@ -9,7 +9,9 @@ decision guide**.
 A Playwright (headless Chromium) renderer behind a tiny Express API. You give it
 a URL; it runs the page's JS and hands back the rendered HTML (or a PNG). It does
 **not** parse, extract, or transform — the caller does that. Errors surface as
-HTTP 500 with an HTML error body.
+HTTP 500 with an HTML error body, except the recognisable render failures below
+(challenge page, upstream HTTP error, selector timeout), which answer with a
+one-line `text/plain` reason.
 
 Base URL in-cluster: `http://screenshot-service:3000`. All POST bodies are JSON;
 send `Content-Type: application/json` and (by convention) `X-API-Key`.
@@ -28,6 +30,7 @@ send `Content-Type: application/json` and (by convention) `X-API-Key`.
   "waitUntil": "networkidle",   // load | domcontentloaded | networkidle | commit (default: screenshot:waitUntil, else networkidle)
   "timeoutMs": 30000,           // page.goto timeout ONLY; on timeout returns partial DOM, no error
   "waitForCss": "ul.results",   // wait for selector visible before capture
+  "waitForCssTimeoutMs": 10000, // bound on the waitForCss wait and the filterCss lookup (default: screenshot:waitForCssTimeoutMs, else 10000)
   "filterCss": "ul.results",    // return this element's innerHTML (single-block path only)
   "blockResources": true,       // default true: images, fonts, media and tracker hosts aren't loaded; false loads everything
   "clickSchedule": [            // optional; presence switches the response to JSON multi-DOM
@@ -42,7 +45,10 @@ send `Content-Type: application/json` and (by convention) `X-API-Key`.
    `waitUntil: "domcontentloaded"` if `networkidle` is slow or never settles.
 2. **Content appears after an XHR/JS render** → add `waitForCss` for an element
    that only exists once the list is present. (Single-block path: this wait is
-   **strict 30s**; if it never appears you get a 500.)
+   **strict, 10s** by default (`waitForCssTimeoutMs`); if it never appears you
+   get a 500 `waitForCss '…' not visible after 10000ms`. If the page is a bot
+   challenge or an HTTP >= 400 page the service doesn't wait at all — see
+   "Failure outcomes".)
 3. **You only want a sub-tree** → add `filterCss`. It must match **exactly one**
    element (strict locator) — 0 or 2+ matches ⇒ 500. Prefer an `id` or a unique
    container; do **not** use comma selectors like `main, div.content`.
@@ -104,13 +110,18 @@ honours the `server:postLimit` body cap (default `10mb`).
 - **`filterCss` is strict** (single match) on the non-clickSchedule path — the #1
   cause of surprise 500s. If you need a multi-match container, fetch the full DOM
   (omit `filterCss`) and scope client-side.
-- **`waitForCss` 30s strict timeout** on the single-block path becomes a 500 if
-  the selector never shows (anti-bot block, wrong selector, lazy content). On the
-  `clickSchedule` path the same wait is tolerant.
+- **`waitForCss` 10s strict timeout** (`waitForCssTimeoutMs` /
+  `screenshot:waitForCssTimeoutMs`) on the single-block path becomes a 500 if
+  the selector never shows on a real page (wrong selector, lazy content). The
+  same bound applies to the `filterCss` lookup. On the `clickSchedule` path the
+  wait is tolerant.
+- **Challenge / error pages fail fast** when a selector was asked for: no
+  selector wait, a 502 instead (see "Failure outcomes").
 - **`networkidle` can hang** on pages with long-polling/analytics; `timeoutMs`
   bounds it (and partial DOM is returned), or switch `waitUntil`.
 - **Anti-bot blocks** (Akamai/Cloudflare "Access Denied", reCAPTCHA) return a
-  200 with a block-page body — not an error. Inspect the DOM; no option fixes a
+  200 with a block-page body — not an error — unless a `waitForCss`/`filterCss`
+  was asked for (then a 502 `challenge`). Inspect the DOM; no option fixes a
   hard edge block. Stealth mode helps with soft fingerprinting only.
 - **Blocked resources**: DOM renders don't load images, fonts, media or the
   tracker hosts in `screenshot:blockHosts` (PNG renders block only the trackers).
@@ -122,6 +133,23 @@ honours the `server:postLimit` body cap (default `10mb`).
 - **Stealth launch** uses full Chromium and may fail to launch in constrained
   sandboxes; see the README's "Stealth vs headless shell".
 
+## Failure outcomes (single-block path with `waitForCss` / `filterCss`)
+
+Checked straight after navigation, from the main document's status and title:
+
+| Outcome | When | Status | Body (`text/plain`) |
+| --- | --- | --- | --- |
+| `challenge` | title is a bot interstitial ("Just a moment…", "Attention Required", "Access Denied", captcha) | 502 | `blocked by challenge page (403 'Just a moment...')` |
+| `http_error` | main document status >= 400 (429, 502, 504…) | 502 | `upstream HTTP 429` |
+| `selector_timeout` | a real page, but the selector didn't show in time | 500 | `waitForCss 'ul.x' not visible after 10000ms` / `filterCss '#x' not found after 10000ms` |
+
+The outcome is the render span's `browser.outcome` and `error.type`. Without a
+selector, a challenge/error page is still returned as a 200 (the caller
+inspects it). On the `clickSchedule` path a challenge/error page skips the
+pre-click wait but is still captured (200, `browser.outcome` set).
+`screenshot:challengeWaitMs` (default 0 = off) gives a JS challenge that long to
+clear itself before it counts.
+
 ## Behaviour-affecting config
 
 These are service config (not per-request): `screenshot:stealth`,
@@ -131,7 +159,9 @@ These are service config (not per-request): `screenshot:stealth`,
 `screenshot:waitUntil` (default `waitUntil` when the request has none; default
 `networkidle`), `screenshot:blockResources` (default true),
 `screenshot:blockResourceTypes` (default `image,font,media`),
-`screenshot:blockHosts` (comma list, suffix match; defaults in `lib/browser.ts`).
+`screenshot:blockHosts` (comma list, suffix match; defaults in `lib/browser.ts`),
+`screenshot:waitForCssTimeoutMs` (default 10000; per request `waitForCssTimeoutMs`),
+`screenshot:challengeWaitMs` (default 0).
 `otel:enabled`, `otel:endpoint` (OTLP/HTTP base, e.g. `http://otel-collector:4318`),
 `otel:serviceName`, `otel:environment`, `otel:metricsIntervalSecs` (60) … — same
 keys as the Rust services, read by hs.utils' `otel` module (its README has the
@@ -143,6 +173,8 @@ not exported) and `otel:apiKeyRequired=false` (the collector holds the key). Set
 ## Code map
 
 - `lib/route/htmlDom.ts` — DOM endpoint + `runClickSchedule`.
+- `lib/renderOutcome.ts` — selector timeout resolution, `classifyPage`
+  (challenge / http_error), `RenderOutcomeError`, `errorType`.
 - `lib/clickSchedule.ts` — `normalizeClickSchedule` (coerces/validates steps).
 - `lib/route/screenshot.ts` — PNG endpoints.
 - `lib/browser.ts` — `launchBrowser` / `createPage` (stealth) / `throttleHost`.

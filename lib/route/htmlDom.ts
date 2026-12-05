@@ -10,6 +10,12 @@ import { Page } from 'playwright';
 import { createPage, launchBrowser, throttleHost } from '../browser';
 import { errorType, inSpan, observePage } from '../telemetry';
 import {
+  RenderOutcomeError,
+  classifyPage,
+  resolveSelectorTimeoutMs,
+  withSelectorTimeout,
+} from '../renderOutcome';
+import {
   ClickStep,
   DEFAULT_CLICK_TIMEOUT_MS,
   DEFAULT_STEP_DELAY_MS,
@@ -17,7 +23,7 @@ import {
 } from '../clickSchedule';
 
 const log = logging('routes:htmlDom');
-const { configString } = config;
+const { configString, configInteger, get: configGet } = config;
 
 const router = express.Router();
 
@@ -117,6 +123,33 @@ async function serializeDom(
   return contentWithRetry(page);
 }
 
+const CHALLENGE_POLL_MS = 500;
+
+/**
+ * Is the page a bot challenge or an upstream error page? Judged from the
+ * main document's last status and the title, straight after navigation. With
+ * `screenshot:challengeWaitMs` > 0 a challenge is given that long to clear
+ * itself (a JS challenge that passes navigates to the real page) before it
+ * counts; 0 (the default) gives up at once.
+ */
+async function blockedPage(
+  page: Page,
+  docStatus: () => number | undefined,
+): Promise<RenderOutcomeError | undefined> {
+  const classify = async () =>
+    classifyPage(docStatus(), await page.title().catch(() => undefined));
+  let blocked = await classify();
+  const deadline = Date.now() + configInteger('screenshot:challengeWaitMs', 0);
+  while (blocked?.outcome === 'challenge' && Date.now() < deadline) {
+    // Sequential polling by design: each check needs the previous wait.
+    // eslint-disable-next-line no-await-in-loop
+    await page.waitForTimeout(CHALLENGE_POLL_MS);
+    // eslint-disable-next-line no-await-in-loop
+    blocked = await classify();
+  }
+  return blocked;
+}
+
 /** One click/scroll step; best-effort, so a failure is logged and skipped. */
 async function runStep(
   page: Page,
@@ -165,12 +198,16 @@ async function runClickSchedule(
   page: Page,
   url: string,
   waitForCss: string | undefined,
+  selectorTimeoutMs: number,
   steps: ClickStep[],
   expandShadow: boolean,
 ): Promise<string[]> {
   if (waitForCss && waitForCss.trim() !== '') {
     try {
-      await page.waitForSelector(waitForCss, { state: 'visible' });
+      await page.waitForSelector(waitForCss, {
+        state: 'visible',
+        timeout: selectorTimeoutMs,
+      });
     } catch (e: any) {
       log.warn(
         `waitForCss '${waitForCss}' not visible before clicks for ${url}: ${e?.message}`,
@@ -206,6 +243,7 @@ router.post(
       clickSchedule,
       expandShadowDom,
       blockResources,
+      waitForCssTimeoutMs,
     } = req.body as {
       url: string;
       waitForCss?: string;
@@ -231,6 +269,9 @@ router.post(
       // Opt-out: false loads images, fonts, media and trackers too (see
       // installBlocking). Defaults to blocking them for DOM renders.
       blockResources?: boolean;
+      // Timeout for the waitForCss wait and the filterCss lookup; defaults to
+      // screenshot:waitForCssTimeoutMs (10000). See lib/renderOutcome.ts.
+      waitForCssTimeoutMs?: number;
     };
 
     // A caller's waitUntil (rss-converter sends a publisher's own setting)
@@ -243,6 +284,12 @@ router.post(
     const block = blockResources === false ? 'none' : 'dom';
     const steps = normalizeClickSchedule(clickSchedule);
     const expandShadow = expandShadowDom === true;
+    const selectorTimeoutMs = resolveSelectorTimeoutMs(
+      waitForCssTimeoutMs,
+      configGet('screenshot:waitForCssTimeoutMs'),
+    );
+    const hasWaitForCss = !!waitForCss && waitForCss.trim() !== '';
+    const hasFilterCss = !!filterCss && filterCss.trim() !== '';
 
     log.debug(
       `HTML DOM request for url: ${url} filterCss: ${filterCss} waitForCss: ${waitForCss} waitUntil: ${goWaitUntil} clicks: ${steps.length}`,
@@ -259,6 +306,7 @@ router.post(
           'browser.filter_css': filterCss || '',
           'browser.click_steps': steps.length,
           'browser.block': block,
+          'browser.selector_timeout_ms': selectorTimeoutMs,
         },
         async (span) => {
           const browser = await inSpan('browser.launch', {}, () =>
@@ -268,6 +316,16 @@ router.post(
           try {
             const { page } = await createPage(browser, { block });
             finish = observePage(page, span);
+            // The main document's latest status (a challenge that clears
+            // navigates again, so the last one wins).
+            let docStatus: number | undefined;
+            page.on('response', (r) => {
+              if (
+                r.request().isNavigationRequest() &&
+                r.frame() === page.mainFrame()
+              )
+                docStatus = r.status();
+            });
             try {
               await page.goto(url, {
                 waitUntil: goWaitUntil,
@@ -286,12 +344,26 @@ router.post(
               });
             }
 
+            // A challenge or error page will never show the selector: don't
+            // wait for it. Only checked when a selector was asked for; a
+            // plain render still returns the block page with a 200.
+            const blocked =
+              hasWaitForCss || (hasFilterCss && steps.length === 0)
+                ? await blockedPage(page, () => docStatus)
+                : undefined;
+
             // ── Click-schedule path: N clicks → N+1 full-DOM blocks ──────────
             if (steps.length > 0) {
+              if (blocked) {
+                // Tolerant path: skip the pre-click wait, still capture.
+                span.setAttribute('browser.outcome', blocked.outcome);
+                log.warn(`${blocked.message} for ${url}; not waiting`);
+              }
               const doms = await runClickSchedule(
                 page,
                 url,
-                waitForCss,
+                blocked ? undefined : waitForCss,
+                selectorTimeoutMs,
                 steps,
                 expandShadow,
               );
@@ -299,26 +371,54 @@ router.post(
             }
 
             // ── Legacy single-block path ─────────────────────────────────────
-            if (waitForCss && waitForCss.trim() !== '') {
+            if (blocked) throw blocked;
+            // Both selector waits are bounded by selectorTimeoutMs, not
+            // Playwright's 30s default; a miss is a selector_timeout.
+            if (hasWaitForCss) {
               await inSpan(
                 'browser.wait_for_css',
                 { selector: waitForCss },
-                () => page.waitForSelector(waitForCss, { state: 'visible' }),
+                () =>
+                  withSelectorTimeout(
+                    'waitForCss',
+                    waitForCss,
+                    selectorTimeoutMs,
+                    () =>
+                      page.waitForSelector(waitForCss, {
+                        state: 'visible',
+                        timeout: selectorTimeoutMs,
+                      }),
+                  ),
               );
             }
 
             let htmlDom: string;
-            if (filterCss && filterCss.trim() !== '') {
+            if (hasFilterCss) {
               htmlDom = await inSpan(
                 'browser.filter_css',
                 { selector: filterCss },
-                () => page.locator(filterCss).evaluate((el) => el.innerHTML),
+                () =>
+                  withSelectorTimeout(
+                    'filterCss',
+                    filterCss,
+                    selectorTimeoutMs,
+                    () =>
+                      page
+                        .locator(filterCss)
+                        .evaluate((el) => el.innerHTML, undefined, {
+                          timeout: selectorTimeoutMs,
+                        }),
+                  ),
               );
             } else {
               htmlDom = await serializeDom(page, expandShadow);
             }
             span.setAttribute('browser.html_bytes', htmlDom.length);
             return { html: htmlDom };
+          } catch (e) {
+            if (e instanceof RenderOutcomeError)
+              span.setAttribute('browser.outcome', e.outcome);
+            throw e;
           } finally {
             await finish?.();
             // Always tear the browser down — on success and on any throw
